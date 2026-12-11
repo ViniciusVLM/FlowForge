@@ -57,6 +57,8 @@ export const createEventFormatter = (startedAt: number, paint: Paint, verbose: b
         return `${stamp(event.at)} ${paint("gray", "⤼")} ${paint("gray", `${event.nodeId.padEnd(width)} pulado (ramo inativo)`)}`;
       case "node.cancelled":
         return `${stamp(event.at)} ${paint("yellow", "■")} ${event.nodeId.padEnd(width)} ${paint("yellow", "cancelado")}`;
+      case "node.restored":
+        return `${stamp(event.at)} ${paint("gray", "↺")} ${paint("gray", `${event.nodeId.padEnd(width)} reaproveitado do checkpoint`)}`;
       case "run.started":
       case "run.finished":
         return undefined;

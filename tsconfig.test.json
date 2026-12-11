@@ -11,6 +11,9 @@
       ],
       "@flowforge/core": [
         "./packages/core/src/index.ts"
+      ],
+      "@flowforge/queue": [
+        "./packages/queue/src/index.ts"
       ]
     }
   },

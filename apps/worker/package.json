@@ -1,0 +1,25 @@
+{
+  "name": "@flowforge/worker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Worker do FlowForge: consome a fila de execuções, aplica retry com backoff e envia falhas definitivas para a DLQ",
+  "type": "module",
+  "main": "./dist/main.js",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "tsc -b --clean",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@flowforge/core": "workspace:*",
+    "@flowforge/queue": "workspace:*",
+    "@flowforge/shared": "workspace:*",
+    "bullmq": "^6.7.13",
+    "ioredis": "^6.1.1",
+    "pino": "^10.4.0",
+    "zod": "^4.6.7"
+  }
+}

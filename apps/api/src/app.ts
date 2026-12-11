@@ -1,0 +1,327 @@
+import { randomUUID } from "node:crypto";
+import Fastify, { type FastifyInstance, type FastifyServerOptions } from "fastify";
+import { validateWorkflow } from "@flowforge/core";
+import {
+  normalizeWebhookPath,
+  validateCronTriggers,
+  webhookRoutesOf,
+  type CronScheduler,
+  type DeadLetterQueue,
+  type RunQueue,
+  type RunStore,
+  type WorkflowStore,
+} from "@flowforge/queue";
+import {
+  IdentifierSchema,
+  isTriggerType,
+  parseWorkflow,
+  RunIdSchema,
+  type RunMeta,
+  type TriggerKind,
+  type Workflow,
+  type WorkflowNode,
+} from "@flowforge/shared";
+import { z } from "zod";
+import { ApiError, errorBody } from "./errors.js";
+
+export interface ApiDeps {
+  readonly workflows: WorkflowStore;
+  readonly runs: RunStore;
+  readonly queue: RunQueue;
+  readonly deadLetters: DeadLetterQueue;
+  readonly scheduler: CronScheduler;
+  /** Tentativas de cada execução (repassado ao registro; o BullMQ aplica no job). */
+  readonly maxAttempts: number;
+  readonly now?: () => Date;
+  readonly newRunId?: () => string;
+  /** Verificação de dependências para `/health` (ex.: PING no Redis). */
+  readonly healthCheck?: () => Promise<boolean>;
+  readonly logger?: FastifyServerOptions["logger"];
+}
+
+const RunRequestSchema = z
+  .object({
+    triggerId: IdentifierSchema.optional(),
+    payload: z.unknown().optional(),
+  })
+  .default({});
+
+const LimitQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(500).default(50),
+  workflowId: IdentifierSchema.optional(),
+});
+
+/** Cabeçalhos que não devem vazar para o payload (e daí para logs e saídas de nós). */
+const SENSITIVE_HEADERS = new Set(["authorization", "cookie", "proxy-authorization", "x-api-key"]);
+
+const triggerKindOf = (node: WorkflowNode): TriggerKind => {
+  switch (node.type) {
+    case "trigger.webhook":
+      return "webhook";
+    case "trigger.cron":
+      return "cron";
+    default:
+      return "manual";
+  }
+};
+
+const parseParam = <T>(schema: z.ZodType<T>, value: unknown, what: string): T => {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) throw new ApiError(400, "INVALID_PARAMETER", `${what} inválido`);
+  return parsed.data;
+};
+
+const parseBody = <T>(schema: z.ZodType<T>, value: unknown): T => {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) {
+    throw new ApiError(
+      400,
+      "INVALID_BODY",
+      "Corpo da requisição inválido",
+      parsed.error.issues.map((issue) => ({ path: issue.path.map(String).join("."), message: issue.message })),
+    );
+  }
+  return parsed.data;
+};
+
+/**
+ * API REST do FlowForge. Não executa workflows: valida, registra e ENFILEIRA.
+ * Responde 202 em milissegundos e o worker faz o trabalho pesado.
+ */
+export const buildApp = (deps: ApiDeps): FastifyInstance => {
+  const now = deps.now ?? (() => new Date());
+  const newRunId = deps.newRunId ?? randomUUID;
+  const app = Fastify({ logger: deps.logger ?? false, bodyLimit: 1024 * 1024 });
+
+  // Webhooks aceitam qualquer content-type (texto puro, XML, form…): o corpo chega como string.
+  app.addContentTypeParser("*", { parseAs: "string" }, (_request, body, done) => done(null, body));
+
+  app.setErrorHandler((error, request, reply) => {
+    if (error instanceof ApiError) {
+      return reply.status(error.statusCode).send(errorBody(error.code, error.message, error.details));
+    }
+    const statusCode = (error as { statusCode?: unknown }).statusCode;
+    if (typeof statusCode === "number" && statusCode >= 400 && statusCode < 500) {
+      return reply.status(statusCode).send(errorBody("BAD_REQUEST", error instanceof Error ? error.message : String(error)));
+    }
+    request.log.error({ err: error }, "erro inesperado");
+    return reply.status(500).send(errorBody("INTERNAL_ERROR", "Erro interno"));
+  });
+
+  app.setNotFoundHandler((request, reply) =>
+    reply.status(404).send(errorBody("NOT_FOUND", `Rota não encontrada: ${request.method} ${request.url}`)),
+  );
+
+  // -------------------------------------------------------------------------
+  // Helpers de domínio
+  // -------------------------------------------------------------------------
+
+  const getWorkflowOr404 = async (id: string): Promise<Workflow> => {
+    const workflow = await deps.workflows.get(id);
+    if (!workflow) throw new ApiError(404, "WORKFLOW_NOT_FOUND", `Workflow "${id}" não encontrado`);
+    return workflow;
+  };
+
+  /** Validação completa antes de aceitar um workflow: forma (Zod) → grafo (core) → cron → rotas de webhook. */
+  const admitWorkflow = async (input: unknown) => {
+    const parsed = parseWorkflow(input);
+    if (!parsed.ok) throw new ApiError(400, "INVALID_SCHEMA", "O documento não segue o schema de workflow", parsed.error);
+    const workflow = parsed.value;
+
+    const plan = validateWorkflow(workflow);
+    if (!plan.ok) throw new ApiError(422, "INVALID_WORKFLOW", "O grafo do workflow é inválido", plan.error);
+
+    const cronIssues = validateCronTriggers(workflow);
+    if (cronIssues.length > 0) throw new ApiError(422, "INVALID_CRON", "Gatilho cron inválido", cronIssues);
+
+    const routes = webhookRoutesOf(workflow);
+    const seen = new Set<string>();
+    for (const route of routes) {
+      const key = `${route.method} ${route.path}`;
+      if (seen.has(key)) {
+        throw new ApiError(409, "WEBHOOK_CONFLICT", `Dois gatilhos usam ${key} no mesmo workflow`, { route });
+      }
+      seen.add(key);
+      const owner = await deps.workflows.findWebhook(route.method, route.path);
+      if (owner && owner.workflowId !== workflow.id) {
+        throw new ApiError(409, "WEBHOOK_CONFLICT", `${key} já pertence ao workflow "${owner.workflowId}"`, { route, owner });
+      }
+    }
+    return { workflow, plan: plan.value, routes };
+  };
+
+  const saveWorkflow = async (input: unknown, mode: "create" | "replace", expectedId?: string) => {
+    const { workflow, plan, routes } = await admitWorkflow(input);
+    if (expectedId !== undefined && workflow.id !== expectedId) {
+      throw new ApiError(400, "ID_MISMATCH", `O id do corpo ("${workflow.id}") difere do id da URL ("${expectedId}")`);
+    }
+    const existed = (await deps.workflows.get(workflow.id)) !== undefined;
+    if (mode === "create" && existed) {
+      throw new ApiError(409, "WORKFLOW_EXISTS", `Workflow "${workflow.id}" já existe (use PUT /workflows/${workflow.id})`);
+    }
+    await deps.workflows.save(workflow);
+    const schedules = await deps.scheduler.sync(workflow);
+    return {
+      created: !existed,
+      body: {
+        workflow,
+        plan: { layers: plan.layers, triggers: plan.triggerIds },
+        webhooks: routes.map((route) => ({ method: route.method, path: `/webhooks${route.path}`, triggerId: route.triggerId })),
+        schedules,
+      },
+    };
+  };
+
+  /** Registra a execução (status `queued`, com snapshot do workflow) e a enfileira. */
+  const startRun = async (workflow: Workflow, triggerId: string, triggerKind: TriggerKind, payload: unknown): Promise<RunMeta> => {
+    const createdAt = now().toISOString();
+    const meta: RunMeta = {
+      id: newRunId(),
+      workflowId: workflow.id,
+      workflowVersion: workflow.version,
+      triggerId,
+      triggerKind,
+      status: "queued",
+      ...(payload === undefined ? {} : { payload }),
+      attempts: 0,
+      maxAttempts: deps.maxAttempts,
+      deadLettered: false,
+      createdAt,
+      updatedAt: createdAt,
+    };
+    await deps.runs.create(meta, workflow);
+    try {
+      await deps.queue.enqueue({ runId: meta.id, workflowId: workflow.id, triggerId, triggerKind });
+    } catch (error) {
+      await deps.runs.updateMeta(meta.id, {
+        status: "failed",
+        error: { message: `Não foi possível enfileirar: ${error instanceof Error ? error.message : String(error)}`, code: "QUEUE_UNAVAILABLE" },
+        finishedAt: now().toISOString(),
+      });
+      throw new ApiError(503, "QUEUE_UNAVAILABLE", "Fila de execuções indisponível; tente novamente", { runId: meta.id });
+    }
+    return meta;
+  };
+
+  const accepted = (meta: RunMeta) => ({ runId: meta.id, status: meta.status, links: { run: `/runs/${meta.id}` } });
+
+  // -------------------------------------------------------------------------
+  // Rotas
+  // -------------------------------------------------------------------------
+
+  app.get("/health", async (_request, reply) => {
+    const healthy = deps.healthCheck ? await deps.healthCheck().catch(() => false) : true;
+    return reply.status(healthy ? 200 : 503).send({ status: healthy ? "ok" : "degraded" });
+  });
+
+  app.post("/workflows", async (request, reply) => {
+    const { body } = await saveWorkflow(request.body, "create");
+    return reply.status(201).send(body);
+  });
+
+  app.put("/workflows/:id", async (request, reply) => {
+    const id = parseParam(IdentifierSchema, (request.params as { id: string }).id, "Id do workflow");
+    const { created, body } = await saveWorkflow(request.body, "replace", id);
+    return reply.status(created ? 201 : 200).send(body);
+  });
+
+  app.get("/workflows", async () => ({ workflows: await deps.workflows.list() }));
+
+  app.get("/workflows/:id", async (request) => {
+    const id = parseParam(IdentifierSchema, (request.params as { id: string }).id, "Id do workflow");
+    return { workflow: await getWorkflowOr404(id) };
+  });
+
+  app.delete("/workflows/:id", async (request, reply) => {
+    const id = parseParam(IdentifierSchema, (request.params as { id: string }).id, "Id do workflow");
+    await getWorkflowOr404(id);
+    await deps.scheduler.remove(id);
+    await deps.workflows.delete(id);
+    return reply.status(204).send();
+  });
+
+  app.post("/workflows/:id/runs", async (request, reply) => {
+    const id = parseParam(IdentifierSchema, (request.params as { id: string }).id, "Id do workflow");
+    const body = parseBody(RunRequestSchema, request.body ?? {});
+    const workflow = await getWorkflowOr404(id);
+    const triggers = workflow.nodes.filter((node) => isTriggerType(node.type));
+
+    let trigger: WorkflowNode | undefined;
+    if (body.triggerId !== undefined) {
+      trigger = triggers.find((node) => node.id === body.triggerId);
+      if (!trigger) throw new ApiError(400, "UNKNOWN_TRIGGER", `"${body.triggerId}" não é um gatilho do workflow "${id}"`);
+    } else {
+      const manual = triggers.filter((node) => node.type === "trigger.manual");
+      trigger = manual.length === 1 ? manual[0] : triggers.length === 1 ? triggers[0] : undefined;
+      if (!trigger) {
+        throw new ApiError(400, "TRIGGER_REQUIRED", `Informe triggerId: o workflow tem os gatilhos ${triggers.map((t) => t.id).join(", ")}`);
+      }
+    }
+
+    const meta = await startRun(workflow, trigger.id, triggerKindOf(trigger), body.payload);
+    return reply.status(202).send(accepted(meta));
+  });
+
+  app.get("/runs", async (request) => {
+    const query = parseBody(LimitQuerySchema, request.query);
+    return { runs: await deps.runs.list({ limit: query.limit, ...(query.workflowId === undefined ? {} : { workflowId: query.workflowId }) }) };
+  });
+
+  app.get("/runs/:id", async (request) => {
+    const id = parseParam(RunIdSchema, (request.params as { id: string }).id, "Id da execução");
+    const run = await deps.runs.get(id);
+    if (!run) throw new ApiError(404, "RUN_NOT_FOUND", `Execução "${id}" não encontrada`);
+    return { run };
+  });
+
+  app.all("/webhooks/*", async (request, reply) => {
+    const path = normalizeWebhookPath((request.params as { "*": string })["*"]);
+    const route = await deps.workflows.findWebhook(request.method, path);
+    if (!route) throw new ApiError(404, "WEBHOOK_NOT_FOUND", `Nenhum gatilho escuta ${request.method} ${path}`);
+    const workflow = await getWorkflowOr404(route.workflowId);
+
+    const headers = Object.fromEntries(Object.entries(request.headers).filter(([name]) => !SENSITIVE_HEADERS.has(name.toLowerCase())));
+    const payload = { body: request.body ?? null, query: request.query ?? {}, headers };
+    const meta = await startRun(workflow, route.triggerId, "webhook", payload);
+    return reply.status(202).send(accepted(meta));
+  });
+
+  app.get("/schedules", async () => ({ schedules: await deps.scheduler.list() }));
+
+  app.get("/dlq", async (request) => {
+    const query = parseBody(LimitQuerySchema, request.query);
+    return { entries: await deps.deadLetters.list(query.limit) };
+  });
+
+  /**
+   * Reprocessa uma execução da DLQ. Os nós que já tinham concluído NÃO rodam de
+   * novo: o worker retoma do checkpoint, a partir do nó que falhou.
+   */
+  app.post("/dlq/:runId/retry", async (request, reply) => {
+    const runId = parseParam(RunIdSchema, (request.params as { runId: string }).runId, "Id da execução");
+    const entry = await deps.deadLetters.get(runId);
+    if (!entry) throw new ApiError(404, "DLQ_ENTRY_NOT_FOUND", `Execução "${runId}" não está na DLQ`);
+    const run = await deps.runs.get(runId);
+    if (!run) throw new ApiError(409, "RUN_EXPIRED", `O estado da execução "${runId}" não existe mais (retenção expirada)`);
+
+    await deps.runs.updateMeta(runId, { status: "queued", deadLettered: false, error: undefined, attempts: 0, finishedAt: undefined });
+    try {
+      await deps.queue.enqueue({ runId, workflowId: run.workflowId, triggerId: run.triggerId, triggerKind: run.triggerKind });
+    } catch (error) {
+      await deps.runs.updateMeta(runId, { status: "failed", deadLettered: true, error: run.error, attempts: run.attempts });
+      throw new ApiError(503, "QUEUE_UNAVAILABLE", `Fila de execuções indisponível: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    await deps.deadLetters.remove(runId);
+    return reply.status(202).send(accepted({ ...run, status: "queued" }));
+  });
+
+  app.delete("/dlq/:runId", async (request, reply) => {
+    const runId = parseParam(RunIdSchema, (request.params as { runId: string }).runId, "Id da execução");
+    if (!(await deps.deadLetters.remove(runId))) {
+      throw new ApiError(404, "DLQ_ENTRY_NOT_FOUND", `Execução "${runId}" não está na DLQ`);
+    }
+    return reply.status(204).send();
+  });
+
+  return app;
+};

@@ -21,11 +21,14 @@ export interface NodeRunState {
   readonly durationMs?: number;
   readonly output?: unknown;
   readonly error?: SerializedError;
+  /** `true` quando a saída veio de um checkpoint (execução retomada), sem reexecutar o nó. */
+  readonly restored?: boolean;
 }
 
 /** Eventos emitidos durante a execução: base para logs, CLI e (Fase 4) WebSockets do canvas. */
 export type RunEvent =
   | { readonly type: "run.started"; readonly workflowId: string; readonly triggerId: string; readonly at: number }
+  | { readonly type: "node.restored"; readonly nodeId: string; readonly output: unknown; readonly at: number }
   | { readonly type: "node.started"; readonly nodeId: string; readonly at: number }
   | { readonly type: "node.succeeded"; readonly nodeId: string; readonly output: unknown; readonly durationMs: number; readonly at: number }
   | { readonly type: "node.failed"; readonly nodeId: string; readonly error: SerializedError; readonly durationMs: number; readonly at: number }
@@ -39,6 +42,12 @@ export interface RunOptions {
   /** Gatilho que inicia a execução. Obrigatório se o workflow tiver mais de um. */
   readonly triggerId?: string;
   readonly triggerPayload?: unknown;
+  /**
+   * Checkpoint: saídas de nós que já concluíram em uma tentativa anterior.
+   * Esses nós não são reexecutados (a saída é reaproveitada), o que permite
+   * retomar uma execução a partir do ponto de falha sem repetir efeitos colaterais.
+   */
+  readonly checkpoint?: Readonly<Record<string, unknown>>;
   /** Máximo de nós executando ao mesmo tempo. Padrão: ilimitado. */
   readonly maxConcurrency?: number;
   readonly signal?: AbortSignal;
@@ -63,7 +72,7 @@ export class RunConfigurationError extends Error {
   override readonly name = "RunConfigurationError";
 
   constructor(
-    readonly code: "TRIGGER_REQUIRED" | "UNKNOWN_TRIGGER" | "INVALID_CONCURRENCY",
+    readonly code: "TRIGGER_REQUIRED" | "UNKNOWN_TRIGGER" | "INVALID_CONCURRENCY" | "INVALID_CHECKPOINT",
     message: string,
   ) {
     super(message);
@@ -101,6 +110,27 @@ const resolveTrigger = (plan: ExecutionPlan, triggerId: string | undefined): str
   return only;
 };
 
+const conditionResult = (output: unknown): boolean | undefined => {
+  const result = (output as { result?: unknown } | null)?.result;
+  return typeof result === "boolean" ? result : undefined;
+};
+
+/** Garante que o checkpoint é coerente com o plano antes de qualquer nó executar. */
+const checkCheckpoint = (plan: ExecutionPlan, checkpoint: Readonly<Record<string, unknown>>, triggerId: string): void => {
+  for (const [nodeId, output] of Object.entries(checkpoint)) {
+    const node = plan.graph.nodes.get(nodeId);
+    if (!node) {
+      throw new RunConfigurationError("INVALID_CHECKPOINT", `Checkpoint contém o nó "${nodeId}", que não existe neste workflow`);
+    }
+    if (node.type === "logic.condition" && conditionResult(output) === undefined) {
+      throw new RunConfigurationError("INVALID_CHECKPOINT", `Checkpoint da condição "${nodeId}" precisa ser { result: boolean }`);
+    }
+    if (nodeId !== triggerId && plan.triggerIds.includes(nodeId)) {
+      throw new RunConfigurationError("INVALID_CHECKPOINT", `Checkpoint contém o gatilho "${nodeId}", diferente do gatilho da execução "${triggerId}"`);
+    }
+  }
+};
+
 /**
  * Executa um plano validado.
  *
@@ -110,7 +140,10 @@ const resolveTrigger = (plan: ExecutionPlan, triggerId: string | undefined): str
  *
  * Política de falha (Fase 1): fail-fast. Ao primeiro nó com erro, nenhum nó novo
  * é iniciado, os que já estão rodando terminam e os pendentes viram `cancelled`.
- * Retry com backoff e DLQ chegam na Fase 2.
+ *
+ * Retomada (Fase 2): com `checkpoint`, os nós já concluídos são restaurados sem
+ * reexecução; o worker usa isso para que o retry com backoff recomece do nó que
+ * falhou, preservando os dados das etapas anteriores.
  */
 export const executeWorkflow = async (plan: ExecutionPlan, options: RunOptions = {}): Promise<RunResult> => {
   const now = options.now ?? Date.now;
@@ -119,6 +152,9 @@ export const executeWorkflow = async (plan: ExecutionPlan, options: RunOptions =
   if (!(maxConcurrency >= 1)) {
     throw new RunConfigurationError("INVALID_CONCURRENCY", `maxConcurrency deve ser >= 1 (recebido ${maxConcurrency})`);
   }
+
+  const checkpoint = options.checkpoint ?? {};
+  checkCheckpoint(plan, checkpoint, triggerId);
 
   const executors = options.executors ?? createDefaultExecutors();
   const emit = (event: RunEvent): void => options.onEvent?.(event);
@@ -135,6 +171,16 @@ export const executeWorkflow = async (plan: ExecutionPlan, options: RunOptions =
 
   const startedAt = now();
   emit({ type: "run.started", workflowId: plan.workflowId, triggerId, at: startedAt });
+
+  for (const nodeId of plan.order) {
+    if (!Object.hasOwn(checkpoint, nodeId)) continue;
+    const output = checkpoint[nodeId];
+    outputs[nodeId] = output;
+    const decision = conditionResult(output);
+    if (decision !== undefined && plan.graph.nodes.get(nodeId)?.type === "logic.condition") decisions.set(nodeId, decision);
+    states.set(nodeId, { status: "succeeded", output, restored: true });
+    emit({ type: "node.restored", nodeId, output, at: startedAt });
+  }
 
   const setState = (id: string, state: NodeRunState): void => {
     states.set(id, state);
@@ -169,8 +215,8 @@ export const executeWorkflow = async (plan: ExecutionPlan, options: RunOptions =
       const output = await executor({ node, outputs: { ...outputs }, triggerPayload: options.triggerPayload, signal: controller.signal });
 
       if (node.type === "logic.condition") {
-        const result = (output as { result?: unknown } | null)?.result;
-        if (typeof result !== "boolean") {
+        const result = conditionResult(output);
+        if (result === undefined) {
           throw new NodeExecutionError("INVALID_OUTPUT", `A condição "${node.id}" deve produzir { result: boolean }`);
         }
         decisions.set(node.id, result);

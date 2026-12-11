@@ -312,4 +312,47 @@ describe("executeWorkflow", () => {
       expect(result.nodes["start"]).toMatchObject({ durationMs: 10 });
     });
   });
+
+  describe("retomada a partir de checkpoint", () => {
+    const plan = assertValidWorkflow(
+      workflow(
+        [trigger("start"), map("a", { v: "{{start.n}}" }), condition("check", "{{a.v}} > 10"), map("big", { ok: true }), map("small", {}), map("end", { from: "{{a.v}}" })],
+        [edge("start", "a"), edge("a", "check"), edge("check", "big", "true"), edge("check", "small", "false"), edge("big", "end"), edge("small", "end")],
+      ),
+    );
+
+    it("não reexecuta nós do checkpoint e reaproveita suas saídas e decisões", async () => {
+      const calls: string[] = [];
+      const spy: NodeExecutor = async (ctx) => {
+        calls.push(ctx.node.id);
+        return createDefaultExecutors()["transform.json"]?.(ctx as never);
+      };
+      const events: RunEvent[] = [];
+      const result = await executeWorkflow(plan, {
+        executors: { ...createDefaultExecutors(), "transform.json": spy },
+        checkpoint: { start: { n: 42 }, a: { v: 42 }, check: { result: true } },
+        onEvent: (e) => events.push(e),
+      });
+
+      expect(result.status).toBe("succeeded");
+      expect(calls).toEqual(["big", "end"]);
+      expect(result.nodes["a"]).toMatchObject({ status: "succeeded", restored: true, output: { v: 42 } });
+      expect(result.nodes["small"]?.status).toBe("skipped");
+      expect(result.outputs["end"]).toEqual({ from: 42 });
+      expect(events.filter((e) => e.type === "node.restored").map((e) => (e as { nodeId: string }).nodeId)).toEqual([
+        "start",
+        "a",
+        "check",
+      ]);
+    });
+
+    it("rejeita checkpoint incoerente com o plano", async () => {
+      await expect(executeWorkflow(plan, { checkpoint: { ghost: {} } })).rejects.toMatchObject({ code: "INVALID_CHECKPOINT" });
+      await expect(executeWorkflow(plan, { checkpoint: { check: { result: "sim" } } })).rejects.toMatchObject({
+        code: "INVALID_CHECKPOINT",
+      });
+      const multi = assertValidWorkflow(workflow([trigger("t1"), trigger("t2"), map("x", {})], [edge("t1", "x"), edge("t2", "x")]));
+      await expect(executeWorkflow(multi, { triggerId: "t1", checkpoint: { t2: {} } })).rejects.toThrow(RunConfigurationError);
+    });
+  });
 });

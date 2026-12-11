@@ -1,0 +1,29 @@
+{
+  "name": "@flowforge/queue",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Infraestrutura assíncrona do FlowForge: filas BullMQ, store de execuções no Redis, agendador Cron, backoff e Dead Letter Queue",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "tsc -b --clean"
+  },
+  "dependencies": {
+    "@flowforge/shared": "workspace:*",
+    "bullmq": "^6.7.13",
+    "cron-parser": "^5.10.7",
+    "ioredis": "^6.1.1",
+    "zod": "^4.6.7"
+  }
+}
