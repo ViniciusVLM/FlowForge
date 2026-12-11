@@ -1,0 +1,19 @@
+{
+  "name": "@flowforge/cli",
+  "version": "0.1.0",
+  "private": true,
+  "description": "CLI do FlowForge: valida e executa workflows JSON localmente",
+  "type": "module",
+  "bin": {
+    "flowforge": "./dist/main.js"
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "tsc -b --clean"
+  },
+  "dependencies": {
+    "@flowforge/core": "workspace:*",
+    "@flowforge/shared": "workspace:*"
+  }
+}

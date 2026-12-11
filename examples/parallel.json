@@ -1,0 +1,41 @@
+{
+  "id": "exemplo_paralelo",
+  "name": "Enriquecimento paralelo (fan-out / fan-in)",
+  "version": 1,
+  "description": "Três consultas independentes rodam ao mesmo tempo: o total leva ~600ms em vez de ~1.2s.",
+  "nodes": [
+    { "id": "start", "type": "trigger.manual", "label": "Início", "position": { "x": 0, "y": 150 } },
+    { "id": "consultar_crm", "type": "utility.wait", "label": "CRM (400ms)", "position": { "x": 250, "y": 0 }, "config": { "durationMs": 400 } },
+    { "id": "consultar_erp", "type": "utility.wait", "label": "ERP (600ms)", "position": { "x": 250, "y": 150 }, "config": { "durationMs": 600 } },
+    { "id": "consultar_fiscal", "type": "utility.wait", "label": "Fiscal (200ms)", "position": { "x": 250, "y": 300 }, "config": { "durationMs": 200 } },
+    {
+      "id": "validar_fiscal",
+      "type": "transform.json",
+      "label": "Validar fiscal",
+      "position": { "x": 500, "y": 300 },
+      "config": { "mapping": { "ok": true, "ms": "{{consultar_fiscal.waitedMs}}" } }
+    },
+    {
+      "id": "consolidar",
+      "type": "transform.json",
+      "label": "Consolidar",
+      "position": { "x": 750, "y": 150 },
+      "config": {
+        "mapping": {
+          "crm_ms": "{{consultar_crm.waitedMs}}",
+          "erp_ms": "{{consultar_erp.waitedMs}}",
+          "fiscal": "{{validar_fiscal}}"
+        }
+      }
+    }
+  ],
+  "edges": [
+    { "id": "e1", "source": "start", "target": "consultar_crm" },
+    { "id": "e2", "source": "start", "target": "consultar_erp" },
+    { "id": "e3", "source": "start", "target": "consultar_fiscal" },
+    { "id": "e4", "source": "consultar_fiscal", "target": "validar_fiscal" },
+    { "id": "e5", "source": "consultar_crm", "target": "consolidar" },
+    { "id": "e6", "source": "consultar_erp", "target": "consolidar" },
+    { "id": "e7", "source": "validar_fiscal", "target": "consolidar" }
+  ]
+}

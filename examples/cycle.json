@@ -1,0 +1,18 @@
+{
+  "id": "exemplo_ciclo",
+  "name": "Fluxo inválido com ciclo",
+  "version": 1,
+  "description": "Deve ser rejeitado: reprocessar → notificar → reprocessar.",
+  "nodes": [
+    { "id": "start", "type": "trigger.manual", "label": "Início", "position": { "x": 0, "y": 0 } },
+    { "id": "buscar", "type": "action.http", "label": "Buscar", "position": { "x": 200, "y": 0 }, "config": { "url": "https://api.exemplo.com/itens" } },
+    { "id": "reprocessar", "type": "transform.json", "label": "Reprocessar", "position": { "x": 400, "y": 0 }, "config": { "mapping": {} } },
+    { "id": "notificar", "type": "transform.json", "label": "Notificar", "position": { "x": 600, "y": 0 }, "config": { "mapping": {} } }
+  ],
+  "edges": [
+    { "id": "e1", "source": "start", "target": "buscar" },
+    { "id": "e2", "source": "buscar", "target": "reprocessar" },
+    { "id": "e3", "source": "reprocessar", "target": "notificar" },
+    { "id": "e4", "source": "notificar", "target": "reprocessar" }
+  ]
+}

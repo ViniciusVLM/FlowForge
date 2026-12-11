@@ -4,3 +4,6 @@ export * from "./topology.js";
 export * from "./interpolation.js";
 export * from "./validate.js";
 export * from "./branching.js";
+export * from "./expression.js";
+export * from "./executors.js";
+export * from "./runner.js";

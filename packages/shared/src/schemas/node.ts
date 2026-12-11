@@ -10,6 +10,7 @@ export const NODE_TYPES = [
   "logic.condition",
   "transform.json",
   "ai.llm",
+  "utility.wait",
 ] as const;
 
 export const NodeTypeSchema = z.enum(NODE_TYPES);
@@ -73,6 +74,11 @@ export const LlmConfigSchema = z.strictObject({
   outputSchema: z.record(z.string(), z.unknown()).optional(),
 });
 
+/** Pausa a ramificação por um tempo fixo (útil para rate limiting e demonstrações de paralelismo). */
+export const WaitConfigSchema = z.strictObject({
+  durationMs: z.number().int().min(0).max(3_600_000),
+});
+
 // ---------------------------------------------------------------------------
 // Nó (união discriminada por `type`)
 // ---------------------------------------------------------------------------
@@ -93,6 +99,7 @@ export const HttpActionNodeSchema = nodeVariant("action.http", HttpActionConfigS
 export const ConditionNodeSchema = nodeVariant("logic.condition", ConditionConfigSchema);
 export const TransformJsonNodeSchema = nodeVariant("transform.json", TransformJsonConfigSchema);
 export const LlmNodeSchema = nodeVariant("ai.llm", LlmConfigSchema);
+export const WaitNodeSchema = nodeVariant("utility.wait", WaitConfigSchema);
 
 export const NodeSchema = z.discriminatedUnion("type", [
   ManualTriggerNodeSchema,
@@ -102,6 +109,7 @@ export const NodeSchema = z.discriminatedUnion("type", [
   ConditionNodeSchema,
   TransformJsonNodeSchema,
   LlmNodeSchema,
+  WaitNodeSchema,
 ]);
 
 /** Nó já validado (defaults aplicados). */

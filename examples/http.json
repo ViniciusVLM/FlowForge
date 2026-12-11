@@ -1,0 +1,43 @@
+{
+  "id": "exemplo_http",
+  "name": "Consulta HTTP real + condição",
+  "version": 1,
+  "description": "Precisa de internet. Busca uma tarefa na JSONPlaceholder e ramifica pelo campo completed.",
+  "nodes": [
+    { "id": "start", "type": "trigger.manual", "label": "Início", "position": { "x": 0, "y": 100 } },
+    {
+      "id": "buscar_tarefa",
+      "type": "action.http",
+      "label": "GET /todos/1",
+      "position": { "x": 220, "y": 100 },
+      "config": { "method": "GET", "url": "https://jsonplaceholder.typicode.com/todos/1", "timeoutMs": 10000 }
+    },
+    {
+      "id": "concluida",
+      "type": "logic.condition",
+      "label": "Concluída?",
+      "position": { "x": 440, "y": 100 },
+      "config": { "expression": "{{buscar_tarefa.data.completed}} == true" }
+    },
+    {
+      "id": "arquivar",
+      "type": "transform.json",
+      "label": "Arquivar",
+      "position": { "x": 660, "y": 0 },
+      "config": { "mapping": { "acao": "arquivar", "titulo": "{{buscar_tarefa.data.title}}" } }
+    },
+    {
+      "id": "lembrar",
+      "type": "transform.json",
+      "label": "Lembrete",
+      "position": { "x": 660, "y": 200 },
+      "config": { "mapping": { "acao": "lembrar", "titulo": "{{buscar_tarefa.data.title}}" } }
+    }
+  ],
+  "edges": [
+    { "id": "e1", "source": "start", "target": "buscar_tarefa" },
+    { "id": "e2", "source": "buscar_tarefa", "target": "concluida" },
+    { "id": "e3", "source": "concluida", "target": "arquivar", "sourceHandle": "true" },
+    { "id": "e4", "source": "concluida", "target": "lembrar", "sourceHandle": "false" }
+  ]
+}

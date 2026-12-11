@@ -1,0 +1,46 @@
+{
+  "id": "exemplo_condicional",
+  "name": "Alerta de preço (IF/ELSE)",
+  "version": 1,
+  "description": "Rode com --payload '{\"produto\": \"Teclado\", \"preco\": 650}' e depois com preco 90.",
+  "nodes": [
+    { "id": "start", "type": "trigger.manual", "label": "Preço recebido", "position": { "x": 0, "y": 100 } },
+    {
+      "id": "caro",
+      "type": "logic.condition",
+      "label": "Acima de R$ 500?",
+      "position": { "x": 220, "y": 100 },
+      "config": { "expression": "{{start.preco}} > 500 && {{start.produto}} != ''" }
+    },
+    {
+      "id": "alerta",
+      "type": "transform.json",
+      "label": "Gerar alerta",
+      "position": { "x": 440, "y": 0 },
+      "config": { "mapping": { "nivel": "alto", "texto": "{{start.produto}} está caro: R$ {{start.preco}}" } }
+    },
+    { "id": "esperar_aprovacao", "type": "utility.wait", "label": "Aguardar aprovação", "position": { "x": 660, "y": 0 }, "config": { "durationMs": 250 } },
+    {
+      "id": "ok",
+      "type": "transform.json",
+      "label": "Preço normal",
+      "position": { "x": 440, "y": 200 },
+      "config": { "mapping": { "nivel": "baixo", "texto": "{{start.produto}} dentro do esperado" } }
+    },
+    {
+      "id": "registrar",
+      "type": "transform.json",
+      "label": "Registrar",
+      "position": { "x": 880, "y": 100 },
+      "config": { "mapping": { "produto": "{{start.produto}}", "caro": "{{caro.result}}" } }
+    }
+  ],
+  "edges": [
+    { "id": "e1", "source": "start", "target": "caro" },
+    { "id": "e2", "source": "caro", "target": "alerta", "sourceHandle": "true" },
+    { "id": "e3", "source": "alerta", "target": "esperar_aprovacao" },
+    { "id": "e4", "source": "caro", "target": "ok", "sourceHandle": "false" },
+    { "id": "e5", "source": "esperar_aprovacao", "target": "registrar" },
+    { "id": "e6", "source": "ok", "target": "registrar" }
+  ]
+}

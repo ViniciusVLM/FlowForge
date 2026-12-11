@@ -6,8 +6,19 @@
     "declarationMap": false,
     "sourceMap": false,
     "paths": {
-      "@flowforge/shared": ["./packages/shared/src/index.ts"]
+      "@flowforge/shared": [
+        "./packages/shared/src/index.ts"
+      ],
+      "@flowforge/core": [
+        "./packages/core/src/index.ts"
+      ]
     }
   },
-  "include": ["packages/*/src/**/*.ts", "packages/*/test/**/*.ts", "vitest.config.ts"]
+  "include": [
+    "packages/*/src/**/*.ts",
+    "packages/*/test/**/*.ts",
+    "apps/*/src/**/*.ts",
+    "apps/*/test/**/*.ts",
+    "vitest.config.ts"
+  ]
 }

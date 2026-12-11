@@ -1,0 +1,29 @@
+{
+  "id": "exemplo_linear",
+  "name": "Pedido: fluxo sequencial",
+  "version": 1,
+  "description": "Cada etapa depende da anterior. Rode com: --payload '{\"cliente\": \"Ana\", \"total\": 250}'",
+  "nodes": [
+    { "id": "start", "type": "trigger.manual", "label": "Novo pedido", "position": { "x": 0, "y": 0 } },
+    {
+      "id": "normalizar",
+      "type": "transform.json",
+      "label": "Normalizar pedido",
+      "position": { "x": 220, "y": 0 },
+      "config": { "mapping": { "cliente": "{{start.cliente}}", "total": "{{start.total}}", "moeda": "BRL" } }
+    },
+    { "id": "aguardar_estoque", "type": "utility.wait", "label": "Reservar estoque", "position": { "x": 440, "y": 0 }, "config": { "durationMs": 300 } },
+    {
+      "id": "confirmar",
+      "type": "transform.json",
+      "label": "Confirmação",
+      "position": { "x": 660, "y": 0 },
+      "config": { "mapping": { "mensagem": "Pedido de {{normalizar.cliente}} confirmado: {{normalizar.total}} {{normalizar.moeda}}" } }
+    }
+  ],
+  "edges": [
+    { "id": "e1", "source": "start", "target": "normalizar" },
+    { "id": "e2", "source": "normalizar", "target": "aguardar_estoque" },
+    { "id": "e3", "source": "aguardar_estoque", "target": "confirmar" }
+  ]
+}

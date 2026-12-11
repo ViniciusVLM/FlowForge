@@ -9,12 +9,14 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "tsc -b packages/shared packages/core",
-    "clean": "tsc -b packages/shared packages/core --clean",
-    "typecheck": "tsc -b packages/shared packages/core && tsc -p tsconfig.test.json",
+    "build": "tsc -b packages/shared packages/core apps/cli",
+    "clean": "tsc -b packages/shared packages/core apps/cli --clean",
+    "typecheck": "tsc -b packages/shared packages/core apps/cli && tsc -p tsconfig.test.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
+    "flowforge": "node apps/cli/dist/main.js",
+    "demo": "pnpm build && node apps/cli/dist/main.js run examples/parallel.json",
     "infra:up": "docker compose up -d",
     "infra:down": "docker compose down"
   },
