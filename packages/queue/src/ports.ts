@@ -1,6 +1,7 @@
 import type {
   DeadLetterEntry,
   HttpMethod,
+  NodeExecution,
   NodeState,
   RunJobData,
   RunMeta,
@@ -25,14 +26,51 @@ export interface WebhookRoute {
   readonly triggerId: string;
 }
 
-/** Armazena a definição atual de cada workflow (o versionamento completo chega na Fase 3). */
+export interface WorkflowVersionInfo {
+  readonly workflowId: string;
+  readonly version: number;
+  readonly name: string;
+  readonly message?: string;
+  readonly createdAt: string;
+}
+
+export interface SaveWorkflowOptions {
+  /** Descrição da mudança, guardada no histórico (ex.: "rollback para v2"). */
+  readonly message?: string;
+}
+
+/**
+ * Workflows VERSIONADOS: cada `save` cria uma versão nova e imutável
+ * (o número é atribuído pelo store: atual + 1). Versões antigas nunca são apagadas.
+ */
 export interface WorkflowStore {
+  /** Versão atual; `undefined` se não existir ou tiver sido excluído. */
   get(id: string): Promise<Workflow | undefined>;
   list(): Promise<Workflow[]>;
-  /** Cria ou substitui, atualizando o índice de rotas de webhook atomicamente. */
-  save(workflow: Workflow): Promise<void>;
+  /**
+   * Grava uma nova versão e atualiza as rotas de webhook na mesma transação.
+   * Retorna o workflow com o número de versão atribuído.
+   * Lança `WebhookConflictError` se uma rota já pertencer a outro workflow.
+   */
+  save(workflow: Workflow, options?: SaveWorkflowOptions): Promise<Workflow>;
+  /** Exclusão lógica: some das listagens e libera as rotas, mas o histórico fica. */
   delete(id: string): Promise<boolean>;
   findWebhook(method: string, path: string): Promise<WebhookRoute | undefined>;
+  /** Histórico, da versão mais nova para a mais antiga. */
+  listVersions(id: string): Promise<WorkflowVersionInfo[]>;
+  getVersion(id: string, version: number): Promise<Workflow | undefined>;
+}
+
+export class WebhookConflictError extends Error {
+  override readonly name = "WebhookConflictError";
+
+  constructor(
+    readonly method: string,
+    readonly path: string,
+    readonly ownerWorkflowId?: string,
+  ) {
+    super(`${method} ${path} já pertence ${ownerWorkflowId === undefined ? "a outro workflow" : `ao workflow "${ownerWorkflowId}"`}`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -49,23 +87,53 @@ export interface ListRunsOptions {
   readonly workflowId?: string;
 }
 
+export interface WorkflowMetrics {
+  readonly workflowId: string;
+  readonly since: string;
+  readonly runs: {
+    readonly total: number;
+    readonly byStatus: Readonly<Record<string, number>>;
+    /** Fração de execuções finalizadas que terminaram em falha (0..1). */
+    readonly failureRate: number;
+  };
+  /** Duração ponta a ponta das execuções concluídas com sucesso. */
+  readonly durationMs: { readonly avg: number | null; readonly p50: number | null; readonly p95: number | null };
+  /** Latência por nó, considerando todas as tentativas registradas. */
+  readonly nodes: readonly {
+    readonly nodeId: string;
+    readonly executions: number;
+    readonly failures: number;
+    readonly avgMs: number;
+    readonly p95Ms: number;
+  }[];
+}
+
 /**
  * Estado durável de cada execução: metadados, snapshot do workflow e estado por nó.
  * O estado por nó é gravado a cada transição, então as saídas dos nós concluídos
- * sobrevivem a falhas e formam o CHECKPOINT usado no retry.
+ * sobrevivem a falhas e formam o CHECKPOINT usado no retry e no replay.
  */
 export interface RunStore {
-  /** Cria a execução; retorna `false` (sem alterar nada) se o id já existir. */
+  /**
+   * Cria a execução; retorna `false` (sem alterar nada) se o id já existir.
+   * `workflow` é a versão exata que será executada (stores relacionais apenas a referenciam).
+   */
   create(meta: RunMeta, workflow: Workflow): Promise<boolean>;
   get(runId: string): Promise<RunRecord | undefined>;
   /** Snapshot do workflow congelado na criação: retentativas executam exatamente a mesma definição. */
   getWorkflow(runId: string): Promise<Workflow | undefined>;
   /** Lança `RunNotFoundError` se a execução não existir. */
   updateMeta(runId: string, patch: RunMetaPatch): Promise<RunMeta>;
-  /** Grava o estado de um ou mais nós (cada nó é um campo independente: sem corrida entre ramos paralelos). */
+  /** Grava o estado ATUAL de um ou mais nós (cada nó é independente: sem corrida entre ramos paralelos). */
   putNodes(runId: string, nodes: Readonly<Record<string, NodeState>>): Promise<void>;
+  /** Log append-only: entrada/saída de cada tentativa de cada nó. */
+  appendNodeExecution(execution: NodeExecution): Promise<void>;
+  /** Histórico de tentativas, em ordem cronológica (opcionalmente de um nó). */
+  listNodeExecutions(runId: string, nodeId?: string): Promise<NodeExecution[]>;
   /** Mais recentes primeiro. */
   list(options: ListRunsOptions): Promise<RunMeta[]>;
+  /** Métricas de execução e latência por nó desde `since`. */
+  metrics(workflowId: string, since: Date): Promise<WorkflowMetrics>;
 }
 
 export class RunNotFoundError extends Error {

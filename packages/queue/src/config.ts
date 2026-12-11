@@ -6,6 +6,9 @@ const intFromEnv = (fallback: number, min: number, max: number) =>
 /** Configuração comum a API e worker, lida do ambiente e validada (falha cedo e com mensagem clara). */
 export const RuntimeConfigSchema = z.object({
   REDIS_URL: z.url({ protocol: /^rediss?$/ }).default("redis://localhost:6379"),
+  DATABASE_URL: z.url({ protocol: /^postgres(ql)?$/ }).default("postgresql://flowforge:flowforge@localhost:5432/flowforge"),
+  /** Conexões máximas do pool do PostgreSQL por processo. */
+  DATABASE_POOL_MAX: intFromEnv(10, 1, 200),
   /** Prefixo de todas as chaves no Redis (filas BullMQ e stores). Permite isolar ambientes. */
   FLOWFORGE_PREFIX: z.string().regex(/^[A-Za-z0-9_-]+$/).default("flowforge"),
   // Padrão seguro: só a máquina local. Em container/servidor, defina API_HOST=0.0.0.0.
@@ -18,8 +21,6 @@ export const RuntimeConfigSchema = z.object({
   RUN_BACKOFF_MAX_MS: intFromEnv(60_000, 1, 86_400_000),
   /** Fração aleatória removida do atraso (0 = sem jitter, 1 = "full jitter"). */
   RUN_BACKOFF_JITTER: z.coerce.number().min(0).max(1).default(0.2),
-  /** Por quanto tempo o estado das execuções fica no Redis (Fase 3 leva isso ao PostgreSQL). */
-  RUN_RETENTION_HOURS: intFromEnv(168, 1, 24 * 365),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
 });
 

@@ -65,3 +65,10 @@ export const ancestorsOf = (graph: DagGraph, nodeId: string): Set<string> => {
   }
   return visited;
 };
+
+/** Descendentes (transitivos) de `nodeId`, sem incluir o próprio nó. */
+export const descendantsOf = (graph: DagGraph, nodeId: string): Set<string> => {
+  const reachable = reachableFrom(graph, successors(graph, nodeId));
+  reachable.delete(nodeId);
+  return reachable;
+};

@@ -1,17 +1,20 @@
 #!/usr/bin/env node
 import { pino } from "pino";
+import { createDatabase, PgRunStore, PgWorkflowStore } from "@flowforge/db";
 import { createRedisConnection, loadConfig } from "@flowforge/queue";
 import { createFlowForgeWorker } from "./worker.js";
 
 const config = loadConfig();
 const logger = pino({ name: "flowforge-worker", level: config.LOG_LEVEL });
 const connection = createRedisConnection(config.REDIS_URL, { forWorker: true });
+const database = createDatabase(config.DATABASE_URL, { max: config.DATABASE_POOL_MAX });
 
 const { worker, close } = createFlowForgeWorker({
   connection,
   prefix: config.FLOWFORGE_PREFIX,
   concurrency: config.WORKER_CONCURRENCY,
-  retentionSeconds: config.RUN_RETENTION_HOURS * 3600,
+  runs: new PgRunStore(database.db),
+  workflows: new PgWorkflowStore(database.db),
   backoff: {
     baseDelayMs: config.RUN_BACKOFF_BASE_MS,
     maxDelayMs: config.RUN_BACKOFF_MAX_MS,
@@ -30,6 +33,7 @@ const shutdown = (signal: string): void => {
   logger.info({ signal }, "encerrando worker...");
   close()
     .then(() => connection.quit())
+    .then(() => database.close())
     .then(() => process.exit(0))
     .catch((error: unknown) => {
       logger.error({ err: error }, "erro ao encerrar");

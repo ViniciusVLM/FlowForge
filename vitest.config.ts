@@ -8,6 +8,7 @@ export default defineConfig({
       "@flowforge/shared": fileURLToPath(new URL("./packages/shared/src/index.ts", import.meta.url)),
       "@flowforge/core": fileURLToPath(new URL("./packages/core/src/index.ts", import.meta.url)),
       "@flowforge/queue": fileURLToPath(new URL("./packages/queue/src/index.ts", import.meta.url)),
+      "@flowforge/db": fileURLToPath(new URL("./packages/db/src/index.ts", import.meta.url)),
     },
   },
   test: {
@@ -19,7 +20,7 @@ export default defineConfig({
     coverage: {
       provider: "v8",
       include: ["packages/*/src/**/*.ts", "apps/*/src/**/*.ts"],
-      exclude: ["packages/*/src/index.ts", "apps/*/src/main.ts"],
+      exclude: ["packages/*/src/index.ts", "apps/*/src/main.ts", "packages/db/src/migrate-cli.ts"],
       thresholds: { lines: 90, functions: 90, branches: 85, statements: 90 },
     },
   },

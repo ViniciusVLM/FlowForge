@@ -5,9 +5,9 @@ import {
   createBackoffStrategy,
   createDeadLetterQueue,
   QUEUE_NAMES,
-  RedisRunStore,
-  RedisWorkflowStore,
   type BackoffPolicy,
+  type RunStore,
+  type WorkflowStore,
 } from "@flowforge/queue";
 import type { RunJobData } from "@flowforge/shared";
 import type { ExecutorRegistry, RunEvent } from "@flowforge/core";
@@ -20,7 +20,9 @@ export interface FlowForgeWorkerOptions {
   /** Execuções simultâneas neste processo. */
   readonly concurrency: number;
   readonly backoff: BackoffPolicy;
-  readonly retentionSeconds: number;
+  /** Persistência (PostgreSQL em produção; memória nos testes). */
+  readonly runs: RunStore;
+  readonly workflows: WorkflowStore;
   readonly logger: Logger;
   readonly executors?: ExecutorRegistry;
   readonly maxNodeConcurrency?: number;
@@ -36,15 +38,15 @@ export interface FlowForgeWorker {
 }
 
 /**
- * Monta um worker BullMQ desacoplado da API: só precisa do Redis. Rode quantos
+ * Monta um worker BullMQ desacoplado da API: só precisa do Redis e do banco. Rode quantos
  * processos quiser — o BullMQ garante que cada job é entregue a um worker por vez.
  */
 export const createFlowForgeWorker = (options: FlowForgeWorkerOptions): FlowForgeWorker => {
   const { connection, prefix, logger } = options;
   const deadLetterQueue = createDeadLetterQueue(connection, prefix);
   const deps: ProcessorDeps = {
-    runs: new RedisRunStore(connection, prefix, { retentionSeconds: options.retentionSeconds }),
-    workflows: new RedisWorkflowStore(connection, prefix),
+    runs: options.runs,
+    workflows: options.workflows,
     deadLetters: new BullDeadLetterQueue(deadLetterQueue),
     logger,
     ...(options.executors === undefined ? {} : { executors: options.executors }),

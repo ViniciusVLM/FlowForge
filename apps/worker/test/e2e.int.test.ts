@@ -1,14 +1,15 @@
 /**
- * Teste de integração ponta a ponta com Redis REAL:
- *   API Fastify → BullMQ/Redis → workers → API externa simulada (instável) → RunStore/DLQ.
+ * Teste de integração ponta a ponta com Redis e PostgreSQL REAIS:
+ *   API Fastify → BullMQ/Redis → workers → API externa simulada (instável) → PostgreSQL/DLQ.
  *
- * Requer Redis (`pnpm infra:up`). Sem Redis acessível, a suíte é pulada.
+ * Requer `pnpm infra:up`. Sem Redis ou Postgres acessíveis, a suíte é pulada.
  */
 import { randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { Redis } from "ioredis";
+import type { Redis } from "ioredis";
+import { PgRunStore, PgWorkflowStore } from "@flowforge/db";
 import {
   BullCronScheduler,
   BullDeadLetterQueue,
@@ -16,30 +17,21 @@ import {
   createDeadLetterQueue,
   createRedisConnection,
   createRunsQueue,
-  RedisRunStore,
-  RedisWorkflowStore,
 } from "@flowforge/queue";
-import type { RunRecord, WorkflowInput } from "@flowforge/shared";
+import type { NodeExecution, RunRecord, WorkflowInput } from "@flowforge/shared";
+import {
+  createTestDatabase,
+  deleteRedisPrefix,
+  postgresAvailable,
+  REDIS_URL,
+  redisAvailable,
+  type TestDatabase,
+} from "../../../test-support/services.js";
 import { buildApp } from "../../api/src/app.js";
 import { createFlowForgeWorker, type FlowForgeWorker } from "../src/worker.js";
 
-const REDIS_URL = process.env["REDIS_URL"] ?? "redis://localhost:6379";
-
-const redisAvailable = async (): Promise<boolean> => {
-  const probe = new Redis(REDIS_URL, { lazyConnect: true, connectTimeout: 1000, maxRetriesPerRequest: 0, retryStrategy: () => null });
-  probe.on("error", () => {});
-  try {
-    await probe.connect();
-    return (await probe.ping()) === "PONG";
-  } catch {
-    return false;
-  } finally {
-    probe.disconnect();
-  }
-};
-
-const available = await redisAvailable();
-if (!available) console.warn(`[e2e] Redis indisponível em ${REDIS_URL}: suíte de integração pulada (rode pnpm infra:up).`);
+const available = (await redisAvailable()) && (await postgresAvailable());
+if (!available) console.warn("[e2e] Redis ou PostgreSQL indisponível: suíte de integração pulada (rode pnpm infra:up).");
 
 // ---------------------------------------------------------------------------
 // API externa instável: cada path responde conforme um roteiro de status
@@ -65,7 +57,7 @@ const flakyApi = () => {
   };
 };
 
-describe.skipIf(!available)("Fase 2 ponta a ponta (Redis real)", () => {
+describe.skipIf(!available)("Fases 2 e 3 ponta a ponta (Redis + PostgreSQL reais)", () => {
   const prefix = `fftest-${randomUUID().slice(0, 8)}`;
   const external = flakyApi();
   let apiRedis: Redis;
@@ -74,9 +66,13 @@ describe.skipIf(!available)("Fase 2 ponta a ponta (Redis real)", () => {
   let workers: FlowForgeWorker[] = [];
   const processedBy = new Map<string, number>();
   let closeQueues: () => Promise<void>;
+  let database: TestDatabase;
 
   beforeAll(async () => {
     await new Promise<void>((resolve) => external.server.listen(0, "127.0.0.1", resolve));
+    database = await createTestDatabase();
+    const runs = new PgRunStore(database.db);
+    const workflows = new PgWorkflowStore(database.db);
     apiRedis = createRedisConnection(REDIS_URL);
     workerRedis = createRedisConnection(REDIS_URL, { forWorker: true });
     const policy = { maxAttempts: 4 };
@@ -88,8 +84,8 @@ describe.skipIf(!available)("Fase 2 ponta a ponta (Redis real)", () => {
     };
 
     app = buildApp({
-      workflows: new RedisWorkflowStore(apiRedis, prefix),
-      runs: new RedisRunStore(apiRedis, prefix, { retentionSeconds: 3600 }),
+      workflows,
+      runs,
       queue: new BullRunQueue(runsQueue, policy),
       deadLetters: new BullDeadLetterQueue(dlqQueue),
       scheduler: new BullCronScheduler(runsQueue, policy),
@@ -102,7 +98,8 @@ describe.skipIf(!available)("Fase 2 ponta a ponta (Redis real)", () => {
         connection: workerRedis,
         prefix,
         concurrency: 4,
-        retentionSeconds: 3600,
+        runs,
+        workflows,
         backoff: { baseDelayMs: 40, maxDelayMs: 400, jitter: 0.2 },
         logger: { info: () => {}, warn: () => {}, error: () => {} },
         onEvent: (_runId, event) => {
@@ -117,17 +114,13 @@ describe.skipIf(!available)("Fase 2 ponta a ponta (Redis real)", () => {
     await Promise.all(workers.map((w) => w.close()));
     await closeQueues?.();
     await app?.close();
-    // Limpa todas as chaves deste teste.
+    // Limpa as chaves Redis e o banco descartável deste teste.
     if (apiRedis) {
-      let cursor = "0";
-      do {
-        const [next, keys] = await apiRedis.scan(cursor, "MATCH", `${prefix}:*`, "COUNT", 500);
-        cursor = next;
-        if (keys.length > 0) await apiRedis.del(...keys);
-      } while (cursor !== "0");
+      await deleteRedisPrefix(apiRedis, prefix);
       await apiRedis.quit();
     }
     await workerRedis?.quit();
+    await database?.drop();
     await new Promise<void>((resolve) => external.server.close(() => resolve()));
   });
 
@@ -273,5 +266,52 @@ describe.skipIf(!available)("Fase 2 ponta a ponta (Redis real)", () => {
 
     expect((await app.inject({ method: "DELETE", url: "/workflows/cron" })).statusCode).toBe(204);
     expect((await app.inject("/schedules")).json().schedules).toEqual([]);
+  });
+
+  it("Time-Travel Replay: corrige o nó 4 numa nova versão e reexecuta só dali em diante", async () => {
+    // Nó "notify" aponta para uma rota inexistente (erro de configuração → 404 → DLQ).
+    const broken = pipeline("replay", "/replay");
+    const withWrongUrl = {
+      ...broken,
+      nodes: broken.nodes.map((node) =>
+        node.id === "notify" ? { ...node, config: { url: `${external.url()}/replay/rota-errada`, method: "POST" } } : node,
+      ),
+    } as WorkflowInput;
+    await register(withWrongUrl);
+    external.set("/replay/rota-errada", [404]);
+
+    const first = await app.inject({ method: "POST", url: "/workflows/replay/runs", payload: { payload: { pedido: 7 } } });
+    const failedId = first.json().runId as string;
+    const failed = await waitForRun(failedId, settled);
+    expect(failed).toMatchObject({ status: "failed", deadLettered: true, attempts: 1, error: { nodeId: "notify" } });
+    expect(external.calls("/replay/orders")).toBe(1);
+
+    // O usuário corrige a URL: nova versão do workflow.
+    const fixed = await app.inject({ method: "PUT", url: "/workflows/replay", payload: pipeline("replay", "/replay") });
+    expect(fixed.json().workflow.version).toBe(2);
+
+    const replay = await app.inject({ method: "POST", url: `/runs/${failedId}/replay`, payload: { fromNodeId: "notify" } });
+    expect(replay.statusCode, replay.body).toBe(202);
+    expect(replay.json()).toMatchObject({ reused: ["start", "orders"], rerun: ["notify", "summary"], workflowVersion: 2 });
+
+    const done = await waitForRun(replay.json().runId, settled);
+    expect(done).toMatchObject({ status: "succeeded", replayOf: failedId, replayFromNodeId: "notify", workflowVersion: 2, payload: { pedido: 7 } });
+    expect(done.nodes["orders"]).toMatchObject({ status: "succeeded", restored: true, input: { url: `${external.url()}/replay/orders` } });
+    expect(done.nodes["summary"]?.output).toEqual({ total: 980, erp: 1 });
+    expect(external.calls("/replay/orders")).toBe(1); // o início NÃO foi refeito
+    expect(external.calls("/replay/notify")).toBe(1);
+
+    // Logs completos de entrada/saída por nó, na execução original e no replay.
+    const originalLog = (await app.inject(`/runs/${failedId}/executions`)).json().executions as NodeExecution[];
+    expect(originalLog.find((e) => e.nodeId === "notify")).toMatchObject({ status: "failed", input: { url: `${external.url()}/replay/rota-errada` } });
+    const replayLog = (await app.inject(`/runs/${done.id}/executions`)).json().executions as NodeExecution[];
+    expect(replayLog.map((e) => e.nodeId)).toEqual(["notify", "summary"]);
+    expect(replayLog[0]).toMatchObject({ status: "succeeded", input: { body: { total: 980 } }, output: { status: 200 } });
+
+    // Histórico de versões e métricas de latência.
+    expect((await app.inject("/workflows/replay/versions")).json().versions).toHaveLength(2);
+    const metrics = (await app.inject("/workflows/replay/metrics")).json().metrics;
+    expect(metrics.runs).toMatchObject({ total: 2, byStatus: { failed: 1, succeeded: 1 }, failureRate: 0.5 });
+    expect(metrics.nodes.find((node: { nodeId: string }) => node.nodeId === "notify")).toMatchObject({ executions: 2, failures: 1 });
   });
 });

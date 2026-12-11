@@ -339,4 +339,140 @@ describe("API", () => {
       expect((await app.inject({ method: "DELETE", url: "/dlq/velho" })).statusCode).toBe(404);
     });
   });
+
+  describe("versionamento (Fase 3)", () => {
+    it("PUT gera nova versão; histórico, consulta por versão e rollback de um clique", async () => {
+      await create();
+      const doc = workflowDoc({ name: "Pedidos v2" });
+      const v2 = await app.inject({ method: "PUT", url: "/workflows/orders", payload: { ...doc, version: 77 } });
+      expect(v2.json().workflow.version).toBe(2); // versão atribuída pelo servidor
+
+      const history = (await app.inject("/workflows/orders/versions")).json().versions;
+      expect(history.map((v: { version: number }) => v.version)).toEqual([2, 1]);
+      expect((await app.inject("/workflows/orders/versions/1")).json().workflow.name).toBe("Pedidos");
+      expect((await app.inject("/workflows/orders/versions/9")).json().error.code).toBe("VERSION_NOT_FOUND");
+      expect((await app.inject("/workflows/orders/versions/zero")).statusCode).toBe(400);
+
+      const rollback = await app.inject({ method: "POST", url: "/workflows/orders/rollback", payload: { version: 1 } });
+      expect(rollback.statusCode).toBe(200);
+      expect(rollback.json()).toMatchObject({ rolledBackFrom: 1, workflow: { version: 3, name: "Pedidos" } });
+      const after = (await app.inject("/workflows/orders/versions")).json().versions;
+      expect(after[0]).toMatchObject({ version: 3, message: "rollback para v1" });
+
+      expect((await app.inject({ method: "POST", url: "/workflows/orders/rollback", payload: { version: 50 } })).statusCode).toBe(404);
+      expect((await app.inject({ method: "POST", url: "/workflows/orders/rollback", payload: {} })).json().error.code).toBe("INVALID_BODY");
+      expect((await app.inject("/workflows/nada/versions")).statusCode).toBe(404);
+    });
+
+    it("aceita workflow sem o campo version", async () => {
+      const { version: _omit, ...doc } = workflowDoc();
+      const res = await create(doc);
+      expect(res.statusCode).toBe(201);
+      expect(res.json().workflow.version).toBe(1);
+    });
+
+    it("conflito de rota detectado pelo store vira 409", async () => {
+      await create();
+      const racing = buildApp({
+        // Simula uma corrida: a checagem prévia não vê o dono da rota, mas o store recusa ao gravar.
+        workflows: {
+          get: (id) => workflows.get(id),
+          list: () => workflows.list(),
+          save: (w, o) => workflows.save(w, o),
+          delete: (id) => workflows.delete(id),
+          findWebhook: async () => undefined,
+          listVersions: (id) => workflows.listVersions(id),
+          getVersion: (id, v) => workflows.getVersion(id, v),
+        },
+        runs,
+        queue,
+        deadLetters,
+        scheduler,
+        maxAttempts: 1,
+      });
+      const res = await racing.inject({ method: "POST", url: "/workflows", payload: workflowDoc({ id: "other" }) });
+      expect(res.statusCode).toBe(409);
+      expect(res.json().error.code).toBe("WEBHOOK_CONFLICT");
+      await racing.close();
+    });
+  });
+
+  describe("replay parcial e métricas (Fase 3)", () => {
+    const linear = (url: string): WorkflowInput => ({
+      id: "pipe",
+      name: "Pipe",
+      nodes: [
+        { id: "start", type: "trigger.manual", label: "s", position: { x: 0, y: 0 }, config: {} },
+        { id: "fetch", type: "action.http", label: "f", position: { x: 0, y: 0 }, config: { url: "http://api.test/a" } },
+        { id: "send", type: "action.http", label: "e", position: { x: 0, y: 0 }, config: { url } },
+        { id: "done", type: "transform.json", label: "d", position: { x: 0, y: 0 }, config: { mapping: { ok: true } } },
+      ],
+      edges: [
+        { id: "e1", source: "start", target: "fetch" },
+        { id: "e2", source: "fetch", target: "send" },
+        { id: "e3", source: "send", target: "done" },
+      ],
+    } as WorkflowInput);
+
+    const failedRun = async () => {
+      await create(linear("http://api.test/errado"));
+      await app.inject({ method: "POST", url: "/workflows/pipe/runs", payload: { payload: { p: 1 } } });
+      await runs.updateMeta("run-1", { status: "failed", deadLettered: true, attempts: 1, error: { message: "HTTP 404", nodeId: "send" } });
+      await runs.putNodes("run-1", {
+        start: { status: "succeeded", output: { p: 1 }, input: { p: 1 }, attempt: 1 },
+        fetch: { status: "succeeded", output: { status: 200, data: { v: 9 } }, input: { url: "http://api.test/a" }, attempt: 1 },
+        send: { status: "failed", error: { name: "NodeExecutionError", message: "HTTP 404" }, attempt: 1 },
+        done: { status: "cancelled" },
+      });
+    };
+
+    it("corrige o nó (nova versão) e reexecuta a partir dele reaproveitando os dados anteriores", async () => {
+      await failedRun();
+      await app.inject({ method: "PUT", url: "/workflows/pipe", payload: linear("http://api.test/certo") });
+
+      const res = await app.inject({ method: "POST", url: "/runs/run-1/replay", payload: { fromNodeId: "send" } });
+      expect(res.statusCode).toBe(202);
+      expect(res.json()).toMatchObject({ runId: "run-2", replayOf: "run-1", fromNodeId: "send", workflowVersion: 2, reused: ["start", "fetch"], rerun: ["send", "done"] });
+
+      const replay = (await app.inject("/runs/run-2")).json().run;
+      expect(replay).toMatchObject({ status: "queued", replayOf: "run-1", replayFromNodeId: "send", workflowVersion: 2, payload: { p: 1 } });
+      expect(replay.nodes.fetch).toMatchObject({ status: "succeeded", restored: true, output: { data: { v: 9 } } });
+      expect(replay.nodes.send).toBeUndefined();
+      expect(queue.jobs.at(-1)?.data).toEqual({ runId: "run-2", workflowId: "pipe", triggerId: "start", triggerKind: "manual" });
+      expect((await runs.getWorkflow("run-2"))?.nodes.find((node) => node.id === "send")?.config).toMatchObject({ url: "http://api.test/certo" });
+    });
+
+    it("replay numa versão específica e validações", async () => {
+      await failedRun();
+      const pinned = await app.inject({ method: "POST", url: "/runs/run-1/replay", payload: { fromNodeId: "send", version: 1 } });
+      expect(pinned.json().workflowVersion).toBe(1);
+
+      expect((await app.inject({ method: "POST", url: "/runs/run-1/replay", payload: { fromNodeId: "ghost" } })).json().error.code).toBe("UNKNOWN_NODE");
+      expect((await app.inject({ method: "POST", url: "/runs/run-1/replay", payload: { fromNodeId: "done" } })).json().error).toMatchObject({
+        code: "MISSING_UPSTREAM_DATA",
+        details: { nodeIds: ["send"] },
+      });
+      expect((await app.inject({ method: "POST", url: "/runs/run-1/replay", payload: { fromNodeId: "send", version: 8 } })).statusCode).toBe(404);
+      expect((await app.inject({ method: "POST", url: "/runs/nada/replay", payload: { fromNodeId: "send" } })).statusCode).toBe(404);
+      expect((await app.inject({ method: "POST", url: "/runs/run-1/replay", payload: {} })).json().error.code).toBe("INVALID_BODY");
+      // run-2 (pinned) ainda está na fila
+      expect((await app.inject({ method: "POST", url: "/runs/run-2/replay", payload: { fromNodeId: "send" } })).json().error.code).toBe("RUN_IN_PROGRESS");
+    });
+
+    it("histórico de tentativas por nó e métricas do workflow", async () => {
+      await failedRun();
+      await runs.appendNodeExecution({ runId: "run-1", nodeId: "send", attempt: 1, status: "failed", startedAt: 0, finishedAt: 40, durationMs: 40 });
+      await runs.appendNodeExecution({ runId: "run-1", nodeId: "fetch", attempt: 1, status: "succeeded", startedAt: 0, finishedAt: 10, durationMs: 10 });
+
+      expect((await app.inject("/runs/run-1/executions")).json().executions).toHaveLength(2);
+      expect((await app.inject("/runs/run-1/executions?nodeId=send")).json().executions[0]).toMatchObject({ status: "failed" });
+      expect((await app.inject("/runs/nada/executions")).statusCode).toBe(404);
+
+      const metrics = (await app.inject("/workflows/pipe/metrics?days=30")).json().metrics;
+      expect(metrics).toMatchObject({ workflowId: "pipe", runs: { total: 1, byStatus: { failed: 1 }, failureRate: 1 } });
+      expect(metrics.nodes.map((node: { nodeId: string }) => node.nodeId)).toEqual(["fetch", "send"]);
+      expect((await app.inject("/workflows/nada/metrics")).statusCode).toBe(404);
+      expect((await app.inject("/workflows/pipe/metrics?days=0")).statusCode).toBe(400);
+    });
+  });
 });

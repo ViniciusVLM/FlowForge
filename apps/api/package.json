@@ -18,6 +18,7 @@
     "@flowforge/queue": "workspace:*",
     "@flowforge/shared": "workspace:*",
     "fastify": "^5.12.8",
-    "zod": "^4.6.7"
+    "zod": "^4.6.7",
+    "@flowforge/db": "workspace:*"
   }
 }

@@ -135,8 +135,19 @@ describe("processRunJob", () => {
       const run = await runs.get("run-1");
       expect(run).toMatchObject({ status: "succeeded", attempts: 2 });
       expect(run?.error).toBeUndefined();
-      expect(run?.nodes["fetch_orders"]).toMatchObject({ status: "succeeded", restored: true });
+      expect(run?.nodes["fetch_orders"]).toMatchObject({ status: "succeeded", restored: true, attempt: 1, input: { url: ORDERS } });
+      expect(run?.nodes["notify"]).toMatchObject({ attempt: 2, input: { body: { total: 750 } } });
       expect(await deadLetters.list(10)).toEqual([]);
+
+      // Log imutável: cada tentativa de cada nó com entrada e saída.
+      const log = await runs.listNodeExecutions("run-1", "notify");
+      expect(log.map((e) => [e.attempt, e.status])).toEqual([
+        [1, "failed"],
+        [2, "succeeded"],
+      ]);
+      expect(log[0]).toMatchObject({ input: { method: "POST", body: { total: 750 } }, error: { code: "HTTP_ERROR", retryable: true } });
+      expect(log[1]?.output).toMatchObject({ status: 200 });
+      expect(await runs.listNodeExecutions("run-1", "fetch_orders")).toHaveLength(1);
     });
 
     it("erro de rede também é transitório", async () => {
@@ -190,7 +201,7 @@ describe("processRunJob", () => {
 
     expect(outcome.runId).toBe("cron-repeat-cron-orders_pipeline-start-1765454400000");
     const run = await runs.get(outcome.runId);
-    expect(run).toMatchObject({ triggerKind: "cron", status: "succeeded", attempts: 2, workflowVersion: 3 });
+    expect(run).toMatchObject({ triggerKind: "cron", status: "succeeded", attempts: 2, workflowVersion: 1 }); // versão atribuída pelo store
     expect((await runs.list({ limit: 10 })).length).toBe(1);
   });
 
@@ -234,6 +245,9 @@ describe("processRunJob", () => {
       getWorkflow: (id) => inner.getWorkflow(id),
       updateMeta: (id, patch) => inner.updateMeta(id, patch),
       list: (options) => inner.list(options),
+      appendNodeExecution: (e) => inner.appendNodeExecution(e),
+      listNodeExecutions: (id, node) => inner.listNodeExecutions(id, node),
+      metrics: (id, since) => inner.metrics(id, since),
       putNodes: async (id, nodes) => {
         putCalls += 1;
         if (putCalls === 3) throw new Error("Redis caiu");

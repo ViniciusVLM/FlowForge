@@ -46,11 +46,30 @@ export const NodeStateSchema = z.object({
   startedAt: z.number().optional(),
   finishedAt: z.number().optional(),
   durationMs: z.number().optional(),
+  /** Entrada efetiva (config com variáveis resolvidas). */
+  input: z.unknown().optional(),
   output: z.unknown().optional(),
   error: SerializedErrorSchema.optional(),
   restored: z.boolean().optional(),
+  /** Tentativa da execução em que o nó rodou. */
+  attempt: z.number().int().positive().optional(),
 });
 export type NodeState = z.infer<typeof NodeStateSchema>;
+
+/** Registro imutável de UMA execução de um nó (cada tentativa gera um). */
+export const NodeExecutionSchema = z.object({
+  runId: RunIdSchema,
+  nodeId: z.string(),
+  attempt: z.number().int().positive(),
+  status: z.enum(["succeeded", "failed"]),
+  input: z.unknown().optional(),
+  output: z.unknown().optional(),
+  error: SerializedErrorSchema.optional(),
+  startedAt: z.number(),
+  finishedAt: z.number(),
+  durationMs: z.number(),
+});
+export type NodeExecution = z.infer<typeof NodeExecutionSchema>;
 
 export const RunErrorSchema = z.object({
   message: z.string(),
@@ -74,6 +93,9 @@ export const RunMetaSchema = z.object({
   maxAttempts: z.number().int().positive(),
   error: RunErrorSchema.optional(),
   deadLettered: z.boolean(),
+  /** Replay parcial: execução de origem e nó a partir do qual se reexecutou. */
+  replayOf: RunIdSchema.optional(),
+  replayFromNodeId: z.string().optional(),
   createdAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),
   startedAt: z.iso.datetime().optional(),

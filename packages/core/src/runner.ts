@@ -1,7 +1,8 @@
-import type { WorkflowNode } from "@flowforge/shared";
+import { isTriggerType, type WorkflowNode } from "@flowforge/shared";
 import { resolveSkippedNodes } from "./branching.js";
 import { createDefaultExecutors, NodeExecutionError, type ExecutorRegistry, type NodeExecutor } from "./executors.js";
 import { predecessors } from "./graph.js";
+import { interpolate } from "./interpolation.js";
 import type { ExecutionPlan } from "./validate.js";
 
 export type NodeStatus = "pending" | "running" | "succeeded" | "failed" | "skipped" | "cancelled";
@@ -19,6 +20,8 @@ export interface NodeRunState {
   readonly startedAt?: number;
   readonly finishedAt?: number;
   readonly durationMs?: number;
+  /** Entrada efetiva do nó: config com as variáveis já resolvidas (ou o payload, em gatilhos). */
+  readonly input?: unknown;
   readonly output?: unknown;
   readonly error?: SerializedError;
   /** `true` quando a saída veio de um checkpoint (execução retomada), sem reexecutar o nó. */
@@ -29,7 +32,7 @@ export interface NodeRunState {
 export type RunEvent =
   | { readonly type: "run.started"; readonly workflowId: string; readonly triggerId: string; readonly at: number }
   | { readonly type: "node.restored"; readonly nodeId: string; readonly output: unknown; readonly at: number }
-  | { readonly type: "node.started"; readonly nodeId: string; readonly at: number }
+  | { readonly type: "node.started"; readonly nodeId: string; readonly input: unknown; readonly at: number }
   | { readonly type: "node.succeeded"; readonly nodeId: string; readonly output: unknown; readonly durationMs: number; readonly at: number }
   | { readonly type: "node.failed"; readonly nodeId: string; readonly error: SerializedError; readonly durationMs: number; readonly at: number }
   | { readonly type: "node.skipped"; readonly nodeId: string; readonly at: number }
@@ -108,6 +111,19 @@ const resolveTrigger = (plan: ExecutionPlan, triggerId: string | undefined): str
     );
   }
   return only;
+};
+
+/**
+ * Entrada efetiva de um nó, para log/auditoria: a config com os templates resolvidos.
+ * Se a interpolação falhar, devolve a config crua (o executor reportará o erro).
+ */
+export const resolveNodeInput = (node: WorkflowNode, outputs: Readonly<Record<string, unknown>>, triggerPayload: unknown): unknown => {
+  if (isTriggerType(node.type)) return triggerPayload ?? {};
+  try {
+    return interpolate(node.config, outputs);
+  } catch {
+    return node.config;
+  }
 };
 
 const conditionResult = (output: unknown): boolean | undefined => {
@@ -204,8 +220,9 @@ export const executeWorkflow = async (plan: ExecutionPlan, options: RunOptions =
 
   const runNode = async (node: WorkflowNode): Promise<void> => {
     const nodeStartedAt = now();
-    setState(node.id, { status: "running", startedAt: nodeStartedAt });
-    emit({ type: "node.started", nodeId: node.id, at: nodeStartedAt });
+    const input = resolveNodeInput(node, outputs, options.triggerPayload);
+    setState(node.id, { status: "running", startedAt: nodeStartedAt, input });
+    emit({ type: "node.started", nodeId: node.id, input, at: nodeStartedAt });
 
     try {
       const executor = executors[node.type] as NodeExecutor | undefined;
@@ -224,12 +241,12 @@ export const executeWorkflow = async (plan: ExecutionPlan, options: RunOptions =
 
       const finishedAt = now();
       outputs[node.id] = output;
-      setState(node.id, { status: "succeeded", startedAt: nodeStartedAt, finishedAt, durationMs: finishedAt - nodeStartedAt, output });
+      setState(node.id, { status: "succeeded", startedAt: nodeStartedAt, finishedAt, durationMs: finishedAt - nodeStartedAt, input, output });
       emit({ type: "node.succeeded", nodeId: node.id, output, durationMs: finishedAt - nodeStartedAt, at: finishedAt });
     } catch (error) {
       const finishedAt = now();
       if (controller.signal.aborted) {
-        setState(node.id, { status: "cancelled", startedAt: nodeStartedAt, finishedAt });
+        setState(node.id, { status: "cancelled", startedAt: nodeStartedAt, finishedAt, input });
         emit({ type: "node.cancelled", nodeId: node.id, at: finishedAt });
         return;
       }
@@ -240,6 +257,7 @@ export const executeWorkflow = async (plan: ExecutionPlan, options: RunOptions =
         startedAt: nodeStartedAt,
         finishedAt,
         durationMs: finishedAt - nodeStartedAt,
+        input,
         error: serialized,
       });
       emit({ type: "node.failed", nodeId: node.id, error: serialized, durationMs: finishedAt - nodeStartedAt, at: finishedAt });

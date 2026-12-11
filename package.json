@@ -9,9 +9,9 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "tsc -b packages/shared packages/core packages/queue apps/cli apps/api apps/worker",
-    "clean": "tsc -b packages/shared packages/core packages/queue apps/cli apps/api apps/worker --clean",
-    "typecheck": "tsc -b packages/shared packages/core packages/queue apps/cli apps/api apps/worker && tsc -p tsconfig.test.json",
+    "build": "tsc -b packages/shared packages/core packages/queue packages/db apps/cli apps/api apps/worker",
+    "clean": "tsc -b packages/shared packages/core packages/queue packages/db apps/cli apps/api apps/worker --clean",
+    "typecheck": "tsc -b packages/shared packages/core packages/queue packages/db apps/cli apps/api apps/worker && tsc -p tsconfig.test.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
@@ -19,6 +19,8 @@
     "demo": "pnpm build && node apps/cli/dist/main.js run examples/parallel.json",
     "api": "node --env-file-if-exists=.env apps/api/dist/main.js",
     "worker": "node --env-file-if-exists=.env apps/worker/dist/main.js",
+    "db:migrate": "pnpm --filter @flowforge/db db:migrate",
+    "db:generate": "pnpm --filter @flowforge/db db:generate",
     "infra:up": "docker compose up -d",
     "infra:down": "docker compose down",
     "test:unit": "vitest run --exclude \"**/*.int.test.ts\"",
@@ -26,7 +28,10 @@
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
+    "@types/pg": "^8.23.1",
     "@vitest/coverage-v8": "^5.1.2",
+    "ioredis": "^6.1.1",
+    "pg": "^8.23.1",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   }

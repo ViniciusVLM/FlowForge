@@ -2,7 +2,7 @@
 
 Engine open-source de orquestração e automação de workflows (estilo n8n + Airflow).
 
-> **Status: Fase 2 — Filas & Workers.** Banco e replay, canvas e IA chegam nas fases seguintes.
+> **Status: Fase 3 — Banco & Replay.** Canvas visual, IA e observabilidade chegam nas fases seguintes.
 
 ## Estrutura
 
@@ -15,8 +15,9 @@ flowforge/
 ├── examples/             # Fluxos prontos: linear, paralelo, condicional, ciclo, HTTP
 ├── packages/
 │   ├── shared/           # Schemas Zod + tipos: Workflow, Node, Edge, Result
-│   ├── core/             # Motor de DAG: validação, ciclos, camadas paralelas, interpolação, runner
-│   └── queue/            # Filas BullMQ, store de execuções no Redis, Cron, backoff e DLQ
+│   ├── core/             # Motor de DAG: validação, ciclos, camadas paralelas, interpolação, runner, replay
+│   ├── queue/            # Filas BullMQ, Cron, backoff, DLQ e as portas (interfaces) de persistência
+│   └── db/               # PostgreSQL (Drizzle): workflows versionados, execuções, logs por nó, métricas
 ├── docker-compose.yml    # PostgreSQL 17 + Redis 7
 └── vitest.config.ts
 ```
@@ -27,7 +28,7 @@ flowforge/
 pnpm install
 pnpm test            # unitários + integração (a integração é pulada se o Redis não estiver no ar)
 pnpm test:unit       # só unitários, sem Redis
-pnpm test:int        # só integração (Redis real + BullMQ)
+pnpm test:int        # só integração (Redis + PostgreSQL reais; cada suíte cria e apaga um banco próprio)
 pnpm test:coverage   # com cobertura (limites: 90% linhas/funções, 85% branches)
 pnpm typecheck       # tsc estrito em src + testes
 pnpm build           # emite dist/ de todos os pacotes (project references)
@@ -61,7 +62,7 @@ Requisitos: Node ≥ 22, pnpm 10, Docker.
 
 ```bash
 pnpm infra:up && pnpm build
-pnpm api       # http://localhost:3000
+pnpm api       # http://localhost:3000 (aplica as migrações do banco ao subir)
 pnpm worker    # rode em quantos terminais quiser: os workers dividem a fila (ambos leem o .env, se existir)
 ```
 
@@ -70,7 +71,7 @@ cliente ──HTTP──▶ API (Fastify) ──valida, registra, enfileira─�
    ▲               │  responde 202 em ms                          │
    │               └── Cron: Job Schedulers do BullMQ ────────────┤
    │                                                              ▼
-   └──── GET /runs/:id ◀── RunStore (Redis) ◀── estado por nó ── Worker(s)
+   └──── GET /runs/:id ◀── PostgreSQL ◀── estado e log por nó ── Worker(s)
                                                                   │ falha transitória → retry c/ backoff
                                                                   └ falha definitiva / esgotou → DLQ
 ```
@@ -78,7 +79,7 @@ cliente ──HTTP──▶ API (Fastify) ──valida, registra, enfileira─�
 ### Como a resiliência funciona
 
 - **API desacoplada:** a API valida (schema → grafo → cron → rotas), grava a execução como `queued` com um *snapshot* do workflow e enfileira. Quem executa é o worker.
-- **Checkpoint por nó:** cada transição de nó é gravada no Redis. Se um nó falha, a próxima tentativa **retoma do nó que falhou**: os nós concluídos são restaurados (`restored: true`), não reexecutados. Assim nenhuma requisição externa bem-sucedida se repete e nenhum dado é perdido.
+- **Checkpoint por nó:** cada transição de nó é gravada no PostgreSQL. Se um nó falha, a próxima tentativa **retoma do nó que falhou**: os nós concluídos são restaurados (`restored: true`), não reexecutados. Assim nenhuma requisição externa bem-sucedida se repete e nenhum dado é perdido.
 - **Retry seletivo com exponential backoff + jitter:** só falhas transitórias (rede, timeout, HTTP 5xx, 408, 429) voltam para a fila, com atraso `min(máx, base·2^(n−1))·(1−jitter·aleatório)`. Erros definitivos (4xx, interpolação, grafo inválido) vão direto para a DLQ, sem gastar tentativas.
 - **Dead Letter Queue:** falhas definitivas e tentativas esgotadas viram uma entrada na DLQ com o motivo (`RETRIES_EXHAUSTED`, `NON_RETRYABLE`, `INVALID_WORKFLOW`, `WORKFLOW_NOT_FOUND`, `INVALID_JOB`, `WORKER_ERROR`). `POST /dlq/:runId/retry` reprocessa a partir do checkpoint.
 - **Workers horizontais:** vários processos consomem a mesma fila; o BullMQ entrega cada job a um worker por vez e recoloca na fila jobs de workers que morreram. No `SIGTERM`, o worker termina os jobs ativos e o que for interrompido retoma em outro worker.
@@ -114,8 +115,53 @@ curl localhost:3000/runs/<runId>
 | `RUN_MAX_ATTEMPTS` | `5` | Tentativas por execução |
 | `RUN_BACKOFF_BASE_MS` / `RUN_BACKOFF_MAX_MS` | `1000` / `60000` | Atraso inicial e teto do backoff |
 | `RUN_BACKOFF_JITTER` | `0.2` | Fração aleatória do atraso (0 a 1) |
-| `RUN_RETENTION_HOURS` | `168` | Retenção do estado das execuções no Redis (vai para o PostgreSQL na Fase 3) |
+| `DATABASE_URL` | `postgresql://flowforge:flowforge@localhost:5432/flowforge` | Conexão PostgreSQL |
+| `DATABASE_POOL_MAX` | `10` | Conexões do pool por processo |
 | `LOG_LEVEL` | `info` | Nível de log (pino) |
+
+## Fase 3: banco, versionamento e Time-Travel Replay
+
+```
+workflows ──< workflow_versions ──< runs ──< run_nodes          (estado atual de cada nó)
+    │                                  └──< node_executions    (log imutável de cada tentativa)
+    └──< webhook_routes
+```
+
+- **Versionamento:** todo `POST`/`PUT` cria uma versão nova e imutável, numerada pelo servidor. Gravações simultâneas são serializadas (`SELECT … FOR UPDATE`), então duas versões nunca recebem o mesmo número.
+- **Rollback de um clique:** `POST /workflows/:id/rollback { "version": 2 }` cria a v(N+1) com o conteúdo da v2. O histórico nunca é reescrito.
+- **Exclusão lógica:** `DELETE` libera as rotas e os agendamentos, mas versões e execuções continuam consultáveis.
+- **Execução amarrada à versão:** cada execução referencia a versão exata que rodou (chave estrangeira), sem duplicar o JSON.
+- **Logs completos por nó:** cada tentativa de cada nó grava a entrada efetiva (config com as variáveis resolvidas), a saída ou o erro, o horário e a duração.
+- **Rotas de webhook únicas no banco:** a chave primária `(método, path)` impede que dois workflows registrem a mesma rota, mesmo com várias APIs rodando.
+
+### Time-Travel Replay parcial
+
+Se o passo 4 quebrou por erro de configuração: corrija o nó (`PUT`, que gera uma nova versão) e peça o replay a partir dele.
+
+```bash
+curl -X PUT localhost:3000/workflows/pedidos -H 'content-type: application/json' -d @pedidos-corrigido.json
+curl -X POST localhost:3000/runs/<runId>/replay -H 'content-type: application/json' -d '{"fromNodeId": "notificar"}'
+# → 202 { runId, replayOf, workflowVersion: 2, reused: ["start", "buscar"], rerun: ["notificar", "resumo"] }
+```
+
+A nova execução reaproveita as saídas gravadas de tudo que não depende do nó escolhido, incluindo ramos paralelos e as decisões dos IF/ELSE. Reexecuta só o nó e seus descendentes, com o mesmo payload de entrada. Use `"version": 1` para repetir numa versão específica. Se faltarem dados de algum nó anterior (porque ele falhou ou nem rodou), a API recusa com `422 MISSING_UPSTREAM_DATA` e lista esses nós.
+
+### Novos endpoints
+
+| Método e rota | O que faz |
+| --- | --- |
+| `GET /workflows/:id/versions` · `GET /workflows/:id/versions/:v` | Histórico de versões e o conteúdo de uma versão |
+| `POST /workflows/:id/rollback` | Restaura uma versão antiga como versão nova |
+| `POST /runs/:id/replay` | Replay parcial `{ fromNodeId, version? }` |
+| `GET /runs/:id/executions?nodeId=` | Log de entrada/saída de cada tentativa |
+| `GET /workflows/:id/metrics?days=7` | Execuções por status, taxa de falha, duração (média, p50, p95) e latência por nó (média, p95) |
+
+### Banco de dados
+
+```bash
+pnpm db:migrate    # aplica as migrações (a API também aplica ao subir)
+pnpm db:generate   # gera uma nova migração após alterar packages/db/src/schema.ts
+```
 
 ### Testes de falha simulada
 
@@ -125,7 +171,8 @@ curl localhost:3000/runs/<runId>
 - uma API fora do ar esgota as tentativas, cai na DLQ e, depois de voltar, o reprocessamento termina sem refazer o início;
 - um 404 vai direto para a DLQ, com uma única tentativa;
 - 40 webhooks simultâneos são divididos entre os dois workers sem perder nenhum;
-- o Cron dispara execuções e some junto com o workflow.
+- o Cron dispara execuções e some junto com o workflow;
+- um nó com URL errada falha (404); depois da correção, numa nova versão, o replay a partir dele termina sem chamar de novo os passos anteriores. Os logs por tentativa e as métricas refletem as duas execuções.
 
 ## `@flowforge/shared`
 

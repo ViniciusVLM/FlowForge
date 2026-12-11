@@ -1,6 +1,7 @@
 import {
   RunMetaSchema,
   type DeadLetterEntry,
+  type NodeExecution,
   type NodeState,
   type RunJobData,
   type RunMeta,
@@ -9,6 +10,7 @@ import {
 } from "@flowforge/shared";
 import {
   RunNotFoundError,
+  WebhookConflictError,
   webhookKey,
   webhookRoutesOf,
   type CronSchedule,
@@ -18,9 +20,13 @@ import {
   type RunMetaPatch,
   type RunQueue,
   type RunStore,
+  type SaveWorkflowOptions,
   type WebhookRoute,
+  type WorkflowMetrics,
   type WorkflowStore,
+  type WorkflowVersionInfo,
 } from "./ports.js";
+import { computeWorkflowMetrics } from "./metrics.js";
 import { cronSchedulesOf, parseCron } from "./cron.js";
 
 /** Aplica um patch (`undefined` remove o campo) e revalida o resultado. */
@@ -37,44 +43,87 @@ export const applyMetaPatch = (meta: RunMeta, patch: RunMetaPatch, updatedAt: st
 const clone = <T>(value: T): T => structuredClone(value);
 
 /**
- * Implementações em memória das portas. Mesma semântica das versões Redis/BullMQ
+ * Implementações em memória das portas. Mesma semântica das versões PostgreSQL/BullMQ
  * (cópias defensivas, idempotência), usadas nos testes unitários e em demos locais.
  */
 
 export class MemoryWorkflowStore implements WorkflowStore {
-  private readonly workflows = new Map<string, Workflow>();
+  private readonly versions = new Map<string, { workflow: Workflow; info: WorkflowVersionInfo }[]>();
+  private readonly deleted = new Set<string>();
   private readonly webhooks = new Map<string, WebhookRoute>();
 
+  constructor(private readonly now: () => Date = () => new Date()) {}
+
+  private current(id: string): Workflow | undefined {
+    if (this.deleted.has(id)) return undefined;
+    return this.versions.get(id)?.at(-1)?.workflow;
+  }
+
   async get(id: string): Promise<Workflow | undefined> {
-    const found = this.workflows.get(id);
+    const found = this.current(id);
     return found && clone(found);
   }
 
   async list(): Promise<Workflow[]> {
-    return [...this.workflows.values()].map(clone).sort((a, b) => a.id.localeCompare(b.id));
+    return [...this.versions.keys()]
+      .flatMap((id) => {
+        const found = this.current(id);
+        return found ? [clone(found)] : [];
+      })
+      .sort((a, b) => a.id.localeCompare(b.id));
   }
 
-  async save(workflow: Workflow): Promise<void> {
-    await this.delete(workflow.id);
-    this.workflows.set(workflow.id, clone(workflow));
-    for (const route of webhookRoutesOf(workflow)) this.webhooks.set(webhookKey(route.method, route.path), route);
+  async save(workflow: Workflow, options: SaveWorkflowOptions = {}): Promise<Workflow> {
+    const routes = webhookRoutesOf(workflow);
+    for (const route of routes) {
+      const owner = this.webhooks.get(webhookKey(route.method, route.path));
+      if (owner && owner.workflowId !== workflow.id) throw new WebhookConflictError(route.method, route.path, owner.workflowId);
+    }
+    const history = this.versions.get(workflow.id) ?? [];
+    const saved: Workflow = { ...clone(workflow), version: (history.at(-1)?.workflow.version ?? 0) + 1 };
+    const previous = this.current(workflow.id);
+    for (const route of previous ? webhookRoutesOf(previous) : []) this.webhooks.delete(webhookKey(route.method, route.path));
+    for (const route of routes) this.webhooks.set(webhookKey(route.method, route.path), route);
+    history.push({
+      workflow: saved,
+      info: {
+        workflowId: saved.id,
+        version: saved.version,
+        name: saved.name,
+        ...(options.message === undefined ? {} : { message: options.message }),
+        createdAt: this.now().toISOString(),
+      },
+    });
+    this.versions.set(workflow.id, history);
+    this.deleted.delete(workflow.id);
+    return clone(saved);
   }
 
   async delete(id: string): Promise<boolean> {
-    const existing = this.workflows.get(id);
+    const existing = this.current(id);
     if (!existing) return false;
     for (const route of webhookRoutesOf(existing)) this.webhooks.delete(webhookKey(route.method, route.path));
-    this.workflows.delete(id);
+    this.deleted.add(id);
     return true;
   }
 
   async findWebhook(method: string, path: string): Promise<WebhookRoute | undefined> {
     return this.webhooks.get(webhookKey(method, path));
   }
+
+  async listVersions(id: string): Promise<WorkflowVersionInfo[]> {
+    return (this.versions.get(id) ?? []).map((entry) => clone(entry.info)).reverse();
+  }
+
+  async getVersion(id: string, version: number): Promise<Workflow | undefined> {
+    const found = this.versions.get(id)?.find((entry) => entry.workflow.version === version);
+    return found && clone(found.workflow);
+  }
 }
 
 export class MemoryRunStore implements RunStore {
   private readonly runs = new Map<string, { meta: RunMeta; workflow: Workflow; nodes: Record<string, NodeState> }>();
+  private readonly executions: NodeExecution[] = [];
 
   constructor(private readonly now: () => Date = () => new Date()) {}
 
@@ -107,6 +156,15 @@ export class MemoryRunStore implements RunStore {
     Object.assign(run.nodes, clone(nodes));
   }
 
+  async appendNodeExecution(execution: NodeExecution): Promise<void> {
+    if (!this.runs.has(execution.runId)) throw new RunNotFoundError(execution.runId);
+    this.executions.push(clone(execution));
+  }
+
+  async listNodeExecutions(runId: string, nodeId?: string): Promise<NodeExecution[]> {
+    return this.executions.filter((e) => e.runId === runId && (nodeId === undefined || e.nodeId === nodeId)).map(clone);
+  }
+
   async list(options: ListRunsOptions): Promise<RunMeta[]> {
     return [...this.runs.values()]
       .map((run) => run.meta)
@@ -114,6 +172,10 @@ export class MemoryRunStore implements RunStore {
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .slice(0, options.limit)
       .map(clone);
+  }
+
+  async metrics(workflowId: string, since: Date): Promise<WorkflowMetrics> {
+    return computeWorkflowMetrics(workflowId, since, [...this.runs.values()].map((run) => run.meta), this.executions);
   }
 }
 

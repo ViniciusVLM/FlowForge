@@ -194,26 +194,58 @@ export const processRunJob = async (job: RunJob, deps: ProcessorDeps, signal?: A
   logger.info({ ...log, restored: Object.keys(checkpoint) }, "tentativa iniciada");
 
   // 4. Execução: cada evento de nó é persistido em ordem (cadeia de promessas).
+  //    Estado atual em `run_nodes` + log imutável da tentativa em `node_executions`.
   let persistence: Promise<void> = Promise.resolve();
   let persistenceError: unknown;
-  const persist = (nodeId: string, state: NodeState): void => {
-    persistence = persistence
-      .then(() => deps.runs.putNodes(runId, { [nodeId]: state }))
-      .catch((error: unknown) => {
-        persistenceError ??= error;
+  const enqueueWrite = (write: () => Promise<void>): void => {
+    persistence = persistence.then(write).catch((error: unknown) => {
+      persistenceError ??= error;
+    });
+  };
+  const started = new Map<string, { input: unknown; at: number }>();
+  const finish = (nodeId: string, at: number, durationMs: number, result: { output?: unknown; error?: NodeState["error"] }): void => {
+    const begin = started.get(nodeId);
+    const status = result.error === undefined ? "succeeded" : "failed";
+    const state: NodeState = {
+      status,
+      attempt,
+      startedAt: begin?.at ?? at - durationMs,
+      finishedAt: at,
+      durationMs,
+      ...(begin === undefined ? {} : { input: begin.input }),
+      ...(result.output === undefined ? {} : { output: result.output }),
+      ...(result.error === undefined ? {} : { error: result.error }),
+    };
+    enqueueWrite(async () => {
+      await deps.runs.putNodes(runId, { [nodeId]: state });
+      await deps.runs.appendNodeExecution({
+        runId,
+        nodeId,
+        attempt,
+        status,
+        startedAt: state.startedAt as number,
+        finishedAt: at,
+        durationMs,
+        ...(begin === undefined ? {} : { input: begin.input }),
+        ...(result.output === undefined ? {} : { output: result.output }),
+        ...(result.error === undefined ? {} : { error: result.error }),
       });
+    });
   };
   const onEvent = (event: RunEvent): void => {
     deps.onEvent?.(runId, event);
     switch (event.type) {
       case "node.started":
-        persist(event.nodeId, { status: "running", startedAt: event.at });
+        started.set(event.nodeId, { input: event.input, at: event.at });
+        enqueueWrite(() =>
+          deps.runs.putNodes(runId, { [event.nodeId]: { status: "running", startedAt: event.at, input: event.input, attempt } }),
+        );
         break;
       case "node.succeeded":
-        persist(event.nodeId, { status: "succeeded", finishedAt: event.at, durationMs: event.durationMs, output: event.output });
+        finish(event.nodeId, event.at, event.durationMs, { output: event.output });
         break;
       case "node.failed":
-        persist(event.nodeId, { status: "failed", finishedAt: event.at, durationMs: event.durationMs, error: event.error });
+        finish(event.nodeId, event.at, event.durationMs, { error: event.error });
         break;
       default:
         break; // estados finais de pulados/cancelados são gravados no fim, a partir do RunResult.
@@ -244,8 +276,18 @@ export const processRunJob = async (job: RunJob, deps: ProcessorDeps, signal?: A
     // O resultado não foi gravado com segurança: tenta de novo (o checkpoint parcial é aproveitado).
     throw new RetryableRunError(`Falha ao persistir o estado da execução: ${errorMessage(persistenceError)}`, runId);
   }
-  // Snapshot final e consistente de todos os nós (inclui pulados, cancelados e restaurados).
-  await deps.runs.putNodes(runId, result.nodes as Record<string, NodeState>);
+  // Snapshot final e consistente dos nós desta tentativa (pulados, cancelados…). Os restaurados
+  // mantêm o registro original (entrada, duração, tentativa) e ganham a marca `restored`.
+  const finalStates: Record<string, NodeState> = {};
+  for (const [nodeId, state] of Object.entries(result.nodes)) {
+    if (state.restored === true) {
+      const original = record.nodes[nodeId];
+      if (original && original.restored !== true) finalStates[nodeId] = { ...original, restored: true };
+      continue;
+    }
+    finalStates[nodeId] = { ...(state as NodeState), ...(state.status === "skipped" || state.status === "pending" ? {} : { attempt }) };
+  }
+  await deps.runs.putNodes(runId, finalStates);
 
   if (result.status === "succeeded") {
     await deps.runs.updateMeta(runId, { status: "succeeded", error: undefined, finishedAt: now().toISOString() });

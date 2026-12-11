@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from "fastify";
-import { validateWorkflow } from "@flowforge/core";
+import { planReplay, validateWorkflow } from "@flowforge/core";
 import {
   normalizeWebhookPath,
   validateCronTriggers,
+  WebhookConflictError,
   webhookRoutesOf,
   type CronScheduler,
   type DeadLetterQueue,
@@ -16,6 +17,7 @@ import {
   isTriggerType,
   parseWorkflow,
   RunIdSchema,
+  type NodeState,
   type RunMeta,
   type TriggerKind,
   type Workflow,
@@ -45,6 +47,18 @@ const RunRequestSchema = z
     payload: z.unknown().optional(),
   })
   .default({});
+
+const ReplayRequestSchema = z.object({
+  fromNodeId: IdentifierSchema,
+  /** Versão do workflow a usar: "latest" (padrão, a corrigida) ou um número específico. */
+  version: z.union([z.literal("latest"), z.number().int().positive()]).default("latest"),
+});
+
+const RollbackRequestSchema = z.object({ version: z.number().int().positive() });
+
+const MetricsQuerySchema = z.object({ days: z.coerce.number().int().min(1).max(365).default(7) });
+
+const ExecutionsQuerySchema = z.object({ nodeId: IdentifierSchema.optional() });
 
 const LimitQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(500).default(50),
@@ -124,7 +138,8 @@ export const buildApp = (deps: ApiDeps): FastifyInstance => {
 
   /** Validação completa antes de aceitar um workflow: forma (Zod) → grafo (core) → cron → rotas de webhook. */
   const admitWorkflow = async (input: unknown) => {
-    const parsed = parseWorkflow(input);
+    // A versão é atribuída pelo servidor (atual + 1): o cliente pode omiti-la.
+    const parsed = parseWorkflow(input !== null && typeof input === "object" && !Array.isArray(input) ? { version: 1, ...input } : input);
     if (!parsed.ok) throw new ApiError(400, "INVALID_SCHEMA", "O documento não segue o schema de workflow", parsed.error);
     const workflow = parsed.value;
 
@@ -150,7 +165,7 @@ export const buildApp = (deps: ApiDeps): FastifyInstance => {
     return { workflow, plan: plan.value, routes };
   };
 
-  const saveWorkflow = async (input: unknown, mode: "create" | "replace", expectedId?: string) => {
+  const saveWorkflow = async (input: unknown, mode: "create" | "replace", expectedId?: string, message?: string) => {
     const { workflow, plan, routes } = await admitWorkflow(input);
     if (expectedId !== undefined && workflow.id !== expectedId) {
       throw new ApiError(400, "ID_MISMATCH", `O id do corpo ("${workflow.id}") difere do id da URL ("${expectedId}")`);
@@ -159,12 +174,20 @@ export const buildApp = (deps: ApiDeps): FastifyInstance => {
     if (mode === "create" && existed) {
       throw new ApiError(409, "WORKFLOW_EXISTS", `Workflow "${workflow.id}" já existe (use PUT /workflows/${workflow.id})`);
     }
-    await deps.workflows.save(workflow);
-    const schedules = await deps.scheduler.sync(workflow);
+    let saved: Workflow;
+    try {
+      saved = await deps.workflows.save(workflow, message === undefined ? {} : { message });
+    } catch (error) {
+      if (error instanceof WebhookConflictError) {
+        throw new ApiError(409, "WEBHOOK_CONFLICT", error.message, { route: { method: error.method, path: error.path } });
+      }
+      throw error;
+    }
+    const schedules = await deps.scheduler.sync(saved);
     return {
       created: !existed,
       body: {
-        workflow,
+        workflow: saved,
         plan: { layers: plan.layers, triggers: plan.triggerIds },
         webhooks: routes.map((route) => ({ method: route.method, path: `/webhooks${route.path}`, triggerId: route.triggerId })),
         schedules,
@@ -172,8 +195,19 @@ export const buildApp = (deps: ApiDeps): FastifyInstance => {
     };
   };
 
-  /** Registra a execução (status `queued`, com snapshot do workflow) e a enfileira. */
-  const startRun = async (workflow: Workflow, triggerId: string, triggerKind: TriggerKind, payload: unknown): Promise<RunMeta> => {
+  interface StartRunOptions {
+    /** Replay: execução de origem, nó de partida e nós reaproveitados (já concluídos). */
+    readonly replay?: { readonly of: string; readonly fromNodeId: string; readonly nodes: Readonly<Record<string, NodeState>> };
+  }
+
+  /** Registra a execução (status `queued`, com a versão exata do workflow) e a enfileira. */
+  const startRun = async (
+    workflow: Workflow,
+    triggerId: string,
+    triggerKind: TriggerKind,
+    payload: unknown,
+    options: StartRunOptions = {},
+  ): Promise<RunMeta> => {
     const createdAt = now().toISOString();
     const meta: RunMeta = {
       id: newRunId(),
@@ -186,10 +220,12 @@ export const buildApp = (deps: ApiDeps): FastifyInstance => {
       attempts: 0,
       maxAttempts: deps.maxAttempts,
       deadLettered: false,
+      ...(options.replay === undefined ? {} : { replayOf: options.replay.of, replayFromNodeId: options.replay.fromNodeId }),
       createdAt,
       updatedAt: createdAt,
     };
     await deps.runs.create(meta, workflow);
+    if (options.replay !== undefined) await deps.runs.putNodes(meta.id, options.replay.nodes);
     try {
       await deps.queue.enqueue({ runId: meta.id, workflowId: workflow.id, triggerId, triggerKind });
     } catch (error) {
@@ -226,6 +262,42 @@ export const buildApp = (deps: ApiDeps): FastifyInstance => {
   });
 
   app.get("/workflows", async () => ({ workflows: await deps.workflows.list() }));
+
+  app.get("/workflows/:id/versions", async (request) => {
+    const id = parseParam(IdentifierSchema, (request.params as { id: string }).id, "Id do workflow");
+    const versions = await deps.workflows.listVersions(id);
+    if (versions.length === 0) throw new ApiError(404, "WORKFLOW_NOT_FOUND", `Workflow "${id}" não encontrado`);
+    return { versions };
+  });
+
+  app.get("/workflows/:id/versions/:version", async (request) => {
+    const params = request.params as { id: string; version: string };
+    const id = parseParam(IdentifierSchema, params.id, "Id do workflow");
+    const version = parseParam(z.coerce.number().int().positive(), params.version, "Versão");
+    const workflow = await deps.workflows.getVersion(id, version);
+    if (!workflow) throw new ApiError(404, "VERSION_NOT_FOUND", `Versão ${version} do workflow "${id}" não encontrada`);
+    return { workflow };
+  });
+
+  /** Rollback de um clique: a versão antiga vira uma NOVA versão (o histórico é preservado). */
+  app.post("/workflows/:id/rollback", async (request) => {
+    const id = parseParam(IdentifierSchema, (request.params as { id: string }).id, "Id do workflow");
+    const { version } = parseBody(RollbackRequestSchema, request.body);
+    const target = await deps.workflows.getVersion(id, version);
+    if (!target) throw new ApiError(404, "VERSION_NOT_FOUND", `Versão ${version} do workflow "${id}" não encontrada`);
+    const { body } = await saveWorkflow(target, "replace", id, `rollback para v${version}`);
+    return { ...body, rolledBackFrom: version };
+  });
+
+  app.get("/workflows/:id/metrics", async (request) => {
+    const id = parseParam(IdentifierSchema, (request.params as { id: string }).id, "Id do workflow");
+    const { days } = parseBody(MetricsQuerySchema, request.query);
+    if ((await deps.workflows.listVersions(id)).length === 0) {
+      throw new ApiError(404, "WORKFLOW_NOT_FOUND", `Workflow "${id}" não encontrado`);
+    }
+    const since = new Date(now().getTime() - days * 24 * 3600 * 1000);
+    return { metrics: await deps.runs.metrics(id, since) };
+  });
 
   app.get("/workflows/:id", async (request) => {
     const id = parseParam(IdentifierSchema, (request.params as { id: string }).id, "Id do workflow");
@@ -272,6 +344,56 @@ export const buildApp = (deps: ApiDeps): FastifyInstance => {
     const run = await deps.runs.get(id);
     if (!run) throw new ApiError(404, "RUN_NOT_FOUND", `Execução "${id}" não encontrada`);
     return { run };
+  });
+
+  app.get("/runs/:id/executions", async (request) => {
+    const id = parseParam(RunIdSchema, (request.params as { id: string }).id, "Id da execução");
+    const { nodeId } = parseBody(ExecutionsQuerySchema, request.query);
+    if (!(await deps.runs.get(id))) throw new ApiError(404, "RUN_NOT_FOUND", `Execução "${id}" não encontrada`);
+    return { executions: await deps.runs.listNodeExecutions(id, nodeId) };
+  });
+
+  /**
+   * Time-Travel Replay parcial: cria uma NOVA execução que reaproveita as saídas da
+   * execução de origem e reexecuta a partir de `fromNodeId` (por padrão na versão
+   * mais nova do workflow, ou seja, com a correção que o usuário acabou de salvar).
+   */
+  app.post("/runs/:id/replay", async (request, reply) => {
+    const id = parseParam(RunIdSchema, (request.params as { id: string }).id, "Id da execução");
+    const body = parseBody(ReplayRequestSchema, request.body ?? {});
+    const source = await deps.runs.get(id);
+    if (!source) throw new ApiError(404, "RUN_NOT_FOUND", `Execução "${id}" não encontrada`);
+    if (source.status === "queued" || source.status === "running" || source.status === "retrying") {
+      throw new ApiError(409, "RUN_IN_PROGRESS", `A execução "${id}" ainda está em andamento (${source.status})`);
+    }
+
+    const target =
+      body.version === "latest" ? await deps.workflows.get(source.workflowId) : await deps.workflows.getVersion(source.workflowId, body.version);
+    if (!target) {
+      throw new ApiError(404, "VERSION_NOT_FOUND", `Versão ${String(body.version)} do workflow "${source.workflowId}" não encontrada`);
+    }
+    const plan = validateWorkflow(target);
+    if (!plan.ok) throw new ApiError(422, "INVALID_WORKFLOW", "O grafo do workflow é inválido", plan.error);
+
+    const replay = planReplay(plan.value, source.nodes, body.fromNodeId, source.triggerId);
+    if (!replay.ok) throw new ApiError(422, replay.error.code, replay.error.message, replay.error);
+
+    const reusedNodes: Record<string, NodeState> = {};
+    for (const nodeId of replay.value.reused) {
+      const state = source.nodes[nodeId] as NodeState;
+      reusedNodes[nodeId] = { ...state, status: "succeeded", restored: true };
+    }
+    const meta = await startRun(target, source.triggerId, source.triggerKind, source.payload, {
+      replay: { of: source.id, fromNodeId: body.fromNodeId, nodes: reusedNodes },
+    });
+    return reply.status(202).send({
+      ...accepted(meta),
+      replayOf: source.id,
+      fromNodeId: body.fromNodeId,
+      workflowVersion: target.version,
+      reused: replay.value.reused,
+      rerun: replay.value.rerun,
+    });
   });
 
   app.all("/webhooks/*", async (request, reply) => {

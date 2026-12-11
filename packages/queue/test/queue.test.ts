@@ -5,6 +5,9 @@ import {
   BACKOFF_TYPE,
   checkpointOf,
   computeBackoffDelay,
+  computeWorkflowMetrics,
+  percentileCont,
+  WebhookConflictError,
   ConfigError,
   createBackoffStrategy,
   cronScheduleId,
@@ -200,5 +203,54 @@ describe("implementações em memória", () => {
 
     const queue = new MemoryRunQueue();
     expect(await queue.enqueue({ workflowId: "wf", triggerId: "t", triggerKind: "cron" })).toBe("1");
+  });
+
+  it("workflow store versionado: numeração, histórico, conflito de rota e exclusão lógica", async () => {
+    const store = new MemoryWorkflowStore(() => new Date("2026-12-11T00:00:00Z"));
+    expect((await store.save(wf([n("h", "trigger.webhook", { path: "/a" })]))).version).toBe(1);
+    expect((await store.save(wf([n("h", "trigger.webhook", { path: "/a" })]), { message: "ajuste" })).version).toBe(2);
+    expect((await store.listVersions("wf")).map((v) => [v.version, v.message])).toEqual([
+      [2, "ajuste"],
+      [1, undefined],
+    ]);
+    expect((await store.getVersion("wf", 1))?.version).toBe(1);
+    expect(await store.getVersion("wf", 5)).toBeUndefined();
+
+    const other = WorkflowSchema.parse({ id: "outro", name: "o", version: 1, nodes: [n("h", "trigger.webhook", { path: "/a" })], edges: [] });
+    await expect(store.save(other)).rejects.toBeInstanceOf(WebhookConflictError);
+
+    await store.delete("wf");
+    expect(await store.listVersions("wf")).toHaveLength(2);
+    expect((await store.save(other)).version).toBe(1); // rota liberada
+    expect((await store.save(wf([n("t", "trigger.manual", {})]))).version).toBe(3); // numeração continua
+  });
+});
+
+describe("métricas", () => {
+  it("percentil contínuo igual ao percentile_cont do PostgreSQL", () => {
+    expect(percentileCont([], 0.5)).toBeNull();
+    expect(percentileCont([10], 0.95)).toBe(10);
+    expect(percentileCont([100, 300], 0.95)).toBe(290);
+    expect(percentileCont([4, 1, 3, 2], 0.5)).toBe(2.5);
+  });
+
+  it("agrega execuções e latência por nó a partir da data informada", () => {
+    const base = { workflowVersion: 1, triggerId: "t", triggerKind: "manual" as const, attempts: 1, maxAttempts: 1, deadLettered: false };
+    const runs: RunMeta[] = [
+      { ...base, id: "a", workflowId: "wf", status: "succeeded", createdAt: "2026-12-11T01:00:00.000Z", updatedAt: "2026-12-11T01:00:00.000Z", startedAt: "2026-12-11T01:00:00.000Z", finishedAt: "2026-12-11T01:00:00.500Z" },
+      { ...base, id: "b", workflowId: "wf", status: "failed", createdAt: "2026-12-11T02:00:00.000Z", updatedAt: "2026-12-11T02:00:00.000Z" },
+      { ...base, id: "c", workflowId: "wf", status: "succeeded", createdAt: "2026-12-01T00:00:00.000Z", updatedAt: "2026-12-01T00:00:00.000Z" },
+      { ...base, id: "d", workflowId: "outro", status: "succeeded", createdAt: "2026-12-11T02:00:00.000Z", updatedAt: "2026-12-11T02:00:00.000Z" },
+    ];
+    const exec = (runId: string, durationMs: number, status: "succeeded" | "failed" = "succeeded") => ({ runId, nodeId: "n", attempt: 1, status, startedAt: 0, finishedAt: durationMs, durationMs });
+    const metrics = computeWorkflowMetrics("wf", new Date("2026-12-10T00:00:00Z"), runs, [exec("a", 100), exec("b", 300, "failed"), exec("c", 999), exec("d", 1)]);
+    expect(metrics).toEqual({
+      workflowId: "wf",
+      since: "2026-12-10T00:00:00.000Z",
+      runs: { total: 2, byStatus: { succeeded: 1, failed: 1 }, failureRate: 0.5 },
+      durationMs: { avg: 500, p50: 500, p95: 500 },
+      nodes: [{ nodeId: "n", executions: 2, failures: 1, avgMs: 200, p95Ms: 290 }],
+    });
+    expect(computeWorkflowMetrics("wf", new Date("2030-01-01T00:00:00Z"), runs, []).runs.failureRate).toBe(0);
   });
 });
