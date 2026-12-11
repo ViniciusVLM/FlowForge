@@ -1,0 +1,10 @@
+/**
+ * Tipo Result explícito: operações que podem falhar por motivos esperados
+ * (entrada inválida, grafo inválido) retornam Result em vez de lançar exceções.
+ */
+export type Ok<T> = { readonly ok: true; readonly value: T };
+export type Err<E> = { readonly ok: false; readonly error: E };
+export type Result<T, E> = Ok<T> | Err<E>;
+
+export const ok = <T>(value: T): Ok<T> => ({ ok: true, value });
+export const err = <E>(error: E): Err<E> => ({ ok: false, error });
