@@ -17,8 +17,10 @@ import {
   createDeadLetterQueue,
   createRedisConnection,
   createRunsQueue,
+  RedisRunEventBus,
+  withLiveUpdates,
 } from "@flowforge/queue";
-import type { NodeExecution, RunRecord, WorkflowInput } from "@flowforge/shared";
+import type { LiveServerMessage, NodeExecution, RunRecord, WorkflowInput } from "@flowforge/shared";
 import {
   createTestDatabase,
   deleteRedisPrefix,
@@ -67,14 +69,20 @@ describe.skipIf(!available)("Fases 2 e 3 ponta a ponta (Redis + PostgreSQL reais
   const processedBy = new Map<string, number>();
   let closeQueues: () => Promise<void>;
   let database: TestDatabase;
+  let subscriberRedis: Redis;
+  let liveBus: RedisRunEventBus;
 
   beforeAll(async () => {
     await new Promise<void>((resolve) => external.server.listen(0, "127.0.0.1", resolve));
     database = await createTestDatabase();
-    const runs = new PgRunStore(database.db);
+    const pgRuns = new PgRunStore(database.db);
     const workflows = new PgWorkflowStore(database.db);
     apiRedis = createRedisConnection(REDIS_URL);
     workerRedis = createRedisConnection(REDIS_URL, { forWorker: true });
+    subscriberRedis = createRedisConnection(REDIS_URL);
+    liveBus = new RedisRunEventBus({ publisher: apiRedis, subscriber: subscriberRedis, prefix });
+    await liveBus.start();
+    const runs = withLiveUpdates(pgRuns, liveBus);
     const policy = { maxAttempts: 4 };
     const runsQueue = createRunsQueue(apiRedis, prefix);
     const dlqQueue = createDeadLetterQueue(apiRedis, prefix);
@@ -90,6 +98,7 @@ describe.skipIf(!available)("Fases 2 e 3 ponta a ponta (Redis + PostgreSQL reais
       deadLetters: new BullDeadLetterQueue(dlqQueue),
       scheduler: new BullCronScheduler(runsQueue, policy),
       maxAttempts: policy.maxAttempts,
+      events: liveBus,
     });
 
     // Dois workers independentes consumindo a mesma fila (como dois processos/containers).
@@ -98,8 +107,9 @@ describe.skipIf(!available)("Fases 2 e 3 ponta a ponta (Redis + PostgreSQL reais
         connection: workerRedis,
         prefix,
         concurrency: 4,
-        runs,
+        runs: pgRuns,
         workflows,
+        events: new RedisRunEventBus({ publisher: workerRedis, prefix }),
         backoff: { baseDelayMs: 40, maxDelayMs: 400, jitter: 0.2 },
         logger: { info: () => {}, warn: () => {}, error: () => {} },
         onEvent: (_runId, event) => {
@@ -114,6 +124,8 @@ describe.skipIf(!available)("Fases 2 e 3 ponta a ponta (Redis + PostgreSQL reais
     await Promise.all(workers.map((w) => w.close()));
     await closeQueues?.();
     await app?.close();
+    await liveBus?.close();
+    await subscriberRedis?.quit();
     // Limpa as chaves Redis e o banco descartável deste teste.
     if (apiRedis) {
       await deleteRedisPrefix(apiRedis, prefix);
@@ -313,5 +325,34 @@ describe.skipIf(!available)("Fases 2 e 3 ponta a ponta (Redis + PostgreSQL reais
     const metrics = (await app.inject("/workflows/replay/metrics")).json().metrics;
     expect(metrics.runs).toMatchObject({ total: 2, byStatus: { failed: 1, succeeded: 1 }, failureRate: 0.5 });
     expect(metrics.nodes.find((node: { nodeId: string }) => node.nodeId === "notify")).toMatchObject({ executions: 2, failures: 1 });
+  });
+
+  it("tempo real: o cliente WebSocket acompanha cada nó enquanto o worker executa", async () => {
+    await register(pipeline("live", "/live"));
+    await app.ready();
+    const messages: LiveServerMessage[] = [];
+    const socket = await app.injectWS("/ws", {}, { onInit: (ws) => ws.on("message", (raw) => messages.push(JSON.parse(String(raw)))) });
+    socket.send(JSON.stringify({ type: "subscribe", channel: "workflow:live" }));
+    const until = async (predicate: () => boolean) => {
+      const deadline = Date.now() + 10_000;
+      while (!predicate()) {
+        if (Date.now() > deadline) throw new Error(`timeout: ${JSON.stringify(messages.map((m) => m.type))}`);
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    };
+    await until(() => messages.some((m) => m.type === "subscribed"));
+
+    const res = await app.inject({ method: "POST", url: "/webhooks/live", payload: { pedido: 3 } });
+    const runId = res.json().runId as string;
+    await until(() => messages.some((m) => m.type === "run.updated" && m.run.id === runId && m.run.status === "succeeded"));
+    socket.terminate();
+
+    const statuses = messages.flatMap((m) => (m.type === "run.updated" ? [m.run.status] : []));
+    expect(statuses).toEqual(["queued", "running", "succeeded"]);
+    const nodeEvents = messages.flatMap((m) => (m.type === "run.event" && m.event.nodeId !== undefined ? [`${m.event.nodeId}:${m.event.type}`] : []));
+    expect(nodeEvents).toEqual(expect.arrayContaining(["orders:node.started", "orders:node.succeeded", "notify:node.succeeded", "summary:node.succeeded", "start:node.skipped"]));
+    expect(nodeEvents.indexOf("orders:node.succeeded")).toBeLessThan(nodeEvents.indexOf("notify:node.started"));
+    const summary = messages.find((m) => m.type === "run.event" && m.event.nodeId === "summary" && m.event.type === "node.succeeded");
+    expect(summary).toMatchObject({ runId, workflowId: "live", event: { output: { total: 980, erp: 1 } } });
   });
 });

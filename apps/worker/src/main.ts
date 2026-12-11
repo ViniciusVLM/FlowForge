@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { pino } from "pino";
 import { createDatabase, PgRunStore, PgWorkflowStore } from "@flowforge/db";
-import { createRedisConnection, loadConfig } from "@flowforge/queue";
+import { createRedisConnection, loadConfig, RedisRunEventBus } from "@flowforge/queue";
 import { createFlowForgeWorker } from "./worker.js";
 
 const config = loadConfig();
@@ -15,6 +15,7 @@ const { worker, close } = createFlowForgeWorker({
   concurrency: config.WORKER_CONCURRENCY,
   runs: new PgRunStore(database.db),
   workflows: new PgWorkflowStore(database.db),
+  events: new RedisRunEventBus({ publisher: connection, prefix: config.FLOWFORGE_PREFIX }),
   backoff: {
     baseDelayMs: config.RUN_BACKOFF_BASE_MS,
     maxDelayMs: config.RUN_BACKOFF_MAX_MS,

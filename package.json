@@ -11,7 +11,7 @@
   "scripts": {
     "build": "tsc -b packages/shared packages/core packages/queue packages/db apps/cli apps/api apps/worker",
     "clean": "tsc -b packages/shared packages/core packages/queue packages/db apps/cli apps/api apps/worker --clean",
-    "typecheck": "tsc -b packages/shared packages/core packages/queue packages/db apps/cli apps/api apps/worker && tsc -p tsconfig.test.json",
+    "typecheck": "tsc -b packages/shared packages/core packages/queue packages/db apps/cli apps/api apps/worker && tsc -p tsconfig.test.json && tsc -p apps/web",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
@@ -19,6 +19,8 @@
     "demo": "pnpm build && node apps/cli/dist/main.js run examples/parallel.json",
     "api": "node --env-file-if-exists=.env apps/api/dist/main.js",
     "worker": "node --env-file-if-exists=.env apps/worker/dist/main.js",
+    "web": "pnpm --filter @flowforge/web dev",
+    "web:build": "pnpm --filter @flowforge/web build",
     "db:migrate": "pnpm --filter @flowforge/db db:migrate",
     "db:generate": "pnpm --filter @flowforge/db db:generate",
     "infra:up": "docker compose up -d",

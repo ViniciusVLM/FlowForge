@@ -8,11 +8,15 @@ import {
   createRedisConnection,
   createRunsQueue,
   loadConfig,
+  RedisRunEventBus,
+  withLiveUpdates,
 } from "@flowforge/queue";
 import { buildApp } from "./app.js";
 
 const config = loadConfig();
 const redis = createRedisConnection(config.REDIS_URL);
+/** Conexão exclusiva para o modo SUBSCRIBE do Pub/Sub (tempo real). */
+const subscriber = createRedisConnection(config.REDIS_URL);
 const database = createDatabase(config.DATABASE_URL, { max: config.DATABASE_POOL_MAX });
 const prefix = config.FLOWFORGE_PREFIX;
 const policy = { maxAttempts: config.RUN_MAX_ATTEMPTS };
@@ -20,9 +24,12 @@ const policy = { maxAttempts: config.RUN_MAX_ATTEMPTS };
 const runsQueue = createRunsQueue(redis, prefix);
 const deadLetterQueue = createDeadLetterQueue(redis, prefix);
 
+const events = new RedisRunEventBus({ publisher: redis, subscriber, prefix });
+
 const app = buildApp({
   workflows: new PgWorkflowStore(database.db),
-  runs: new PgRunStore(database.db),
+  runs: withLiveUpdates(new PgRunStore(database.db), events),
+  events,
   queue: new BullRunQueue(runsQueue, policy),
   deadLetters: new BullDeadLetterQueue(deadLetterQueue),
   scheduler: new BullCronScheduler(runsQueue, policy),
@@ -45,7 +52,8 @@ const shutdown = (signal: string): void => {
   app
     .close()
     .then(() => Promise.all([runsQueue.close(), deadLetterQueue.close()]))
-    .then(() => redis.quit())
+    .then(() => events.close())
+    .then(() => Promise.all([redis.quit(), subscriber.quit()]))
     .then(() => database.close())
     .then(() => process.exit(0))
     .catch((error: unknown) => {
@@ -59,6 +67,7 @@ process.once("SIGTERM", () => shutdown("SIGTERM"));
 try {
   // Migrações pendentes são aplicadas na subida da API (o worker apenas usa as tabelas).
   await runMigrations(database.db);
+  await events.start();
   await app.listen({ host: config.API_HOST, port: config.API_PORT });
 } catch (error) {
   app.log.error({ err: error }, "falha ao iniciar a API");

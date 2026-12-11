@@ -4,7 +4,15 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Redis } from "ioredis";
 import { WorkflowSchema, type Workflow } from "@flowforge/shared";
 import { deleteRedisPrefix, REDIS_URL, redisAvailable } from "../../../test-support/services.js";
-import { BullCronScheduler, BullDeadLetterQueue, createDeadLetterQueue, createRedisConnection, createRunsQueue } from "../src/index.js";
+import {
+  BullCronScheduler,
+  BullDeadLetterQueue,
+  createDeadLetterQueue,
+  createRedisConnection,
+  createRunsQueue,
+  RedisRunEventBus,
+} from "../src/index.js";
+import type { LiveMessage } from "@flowforge/shared";
 
 const available = await redisAvailable();
 
@@ -69,5 +77,32 @@ describe.skipIf(!available)("BullMQ (integração)", () => {
     expect(await scheduler.list()).toEqual([]);
     await queue.removeJobScheduler("alheio");
     await queue.close();
+  });
+
+  it("RedisRunEventBus: Pub/Sub entre processos (worker publica, API recebe)", async () => {
+    const subscriber = createRedisConnection(REDIS_URL);
+    const apiSide = new RedisRunEventBus({ publisher: redis, subscriber, prefix });
+    const workerSide = new RedisRunEventBus({ publisher: redis, prefix });
+    await expect(workerSide.start()).rejects.toThrow(/subscriber/);
+    await apiSide.start();
+    await apiSide.start(); // idempotente
+
+    const received: LiveMessage[] = [];
+    const arrived = new Promise<void>((resolve) => {
+      apiSide.subscribe((message) => {
+        received.push(message);
+        if (received.length === 2) resolve();
+      });
+    });
+    await redis.publish(apiSide.channel, "{lixo"); // ignorado
+    await redis.publish(`${prefix}:outro-canal`, "{}");
+    await workerSide.publish({ type: "run.event", runId: "r1", workflowId: "w", event: { type: "node.started", nodeId: "a", at: 1 } });
+    await workerSide.publish({ type: "run.event", runId: "r1", workflowId: "w", event: { type: "node.succeeded", nodeId: "a", at: 2 } });
+    await arrived;
+    expect(received.map((m) => (m.type === "run.event" ? m.event.type : m.type))).toEqual(["node.started", "node.succeeded"]);
+
+    await apiSide.close();
+    await apiSide.close();
+    await subscriber.quit();
   });
 });

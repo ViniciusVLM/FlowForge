@@ -20,7 +20,15 @@ export default defineConfig({
     coverage: {
       provider: "v8",
       include: ["packages/*/src/**/*.ts", "apps/*/src/**/*.ts"],
-      exclude: ["packages/*/src/index.ts", "apps/*/src/main.ts", "packages/db/src/migrate-cli.ts"],
+      // No app web medimos a lógica pura (src/lib); componentes, estado e I/O do navegador ficam de fora.
+      exclude: [
+        "packages/*/src/index.ts",
+        "apps/*/src/main.ts",
+        "packages/db/src/migrate-cli.ts",
+        "apps/web/src/*.{ts,tsx}",
+        "apps/web/src/components/**",
+        "apps/web/src/lib/{api,socket}.ts",
+      ],
       thresholds: { lines: 90, functions: 90, branches: 85, statements: 90 },
     },
   },

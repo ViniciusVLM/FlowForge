@@ -43,7 +43,7 @@ export interface ProcessorDeps {
   readonly now?: () => Date;
   readonly logger?: Logger;
   /** Repassa eventos do runner (base para os WebSockets do canvas na Fase 4). */
-  readonly onEvent?: (runId: string, event: RunEvent) => void;
+  readonly onEvent?: (runId: string, event: RunEvent, workflowId: string) => void;
 }
 
 export interface RunOutcome {
@@ -233,7 +233,7 @@ export const processRunJob = async (job: RunJob, deps: ProcessorDeps, signal?: A
     });
   };
   const onEvent = (event: RunEvent): void => {
-    deps.onEvent?.(runId, event);
+    deps.onEvent?.(runId, event, record.workflowId);
     switch (event.type) {
       case "node.started":
         started.set(event.nodeId, { input: event.input, at: event.at });

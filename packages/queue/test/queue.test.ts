@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { WorkflowSchema, type RunMeta, type Workflow } from "@flowforge/shared";
+import { liveChannelsOf, WorkflowSchema, type RunMeta, type Workflow } from "@flowforge/shared";
 import {
   applyMetaPatch,
   BACKOFF_TYPE,
   checkpointOf,
   computeBackoffDelay,
   computeWorkflowMetrics,
+  MemoryRunEventBus,
+  withLiveUpdates,
   percentileCont,
   WebhookConflictError,
   ConfigError,
@@ -252,5 +254,52 @@ describe("métricas", () => {
       nodes: [{ nodeId: "n", executions: 2, failures: 1, avgMs: 200, p95Ms: 290 }],
     });
     expect(computeWorkflowMetrics("wf", new Date("2030-01-01T00:00:00Z"), runs, []).runs.failureRate).toBe(0);
+  });
+});
+
+describe("tempo real", () => {
+  it("barramento em memória isola ouvintes com defeito e permite cancelar", async () => {
+    const bus = new MemoryRunEventBus();
+    const seen: string[] = [];
+    bus.subscribe(() => {
+      throw new Error("ouvinte quebrado");
+    });
+    const off = bus.subscribe((m) => seen.push(m.type));
+    await bus.publish({ type: "run.event", runId: "r", workflowId: "w", event: { type: "run.started", at: 1 } });
+    off();
+    await bus.publish({ type: "run.event", runId: "r", workflowId: "w", event: { type: "run.finished", at: 2 } });
+    expect(seen).toEqual(["run.event"]);
+    expect(bus.published).toHaveLength(2);
+    expect(liveChannelsOf(bus.published[0]!)).toEqual(["*", "workflow:w", "run:r"]);
+  });
+
+  it("withLiveUpdates publica criação e mudanças de status sem bloquear o store", async () => {
+    const bus = new MemoryRunEventBus();
+    const errors: unknown[] = [];
+    const inner = new MemoryRunStore(() => new Date("2026-12-11T00:00:00Z"));
+    const runs = withLiveUpdates(inner, bus);
+    const meta = {
+      id: "r1", workflowId: "wf", workflowVersion: 1, triggerId: "t", triggerKind: "manual" as const, status: "queued" as const,
+      attempts: 0, maxAttempts: 1, deadLettered: false, createdAt: "2026-12-11T00:00:00.000Z", updatedAt: "2026-12-11T00:00:00.000Z",
+    };
+    const snapshot = wf([n("t", "trigger.manual", {})]);
+    expect(await runs.create(meta, snapshot)).toBe(true);
+    expect(await runs.create(meta, snapshot)).toBe(false); // duplicado: não publica
+    await runs.updateMeta("r1", { status: "running" });
+    await runs.putNodes("r1", { t: { status: "succeeded" } });
+    await runs.appendNodeExecution({ runId: "r1", nodeId: "t", attempt: 1, status: "succeeded", startedAt: 0, finishedAt: 1, durationMs: 1 });
+    expect(bus.published.map((m) => (m.type === "run.updated" ? m.run.status : m.type))).toEqual(["queued", "running"]);
+    expect((await runs.get("r1"))?.nodes["t"]?.status).toBe("succeeded");
+    expect(await runs.getWorkflow("r1")).toBeDefined();
+    expect(await runs.list({ limit: 5 })).toHaveLength(1);
+    expect(await runs.listNodeExecutions("r1")).toHaveLength(1);
+    expect((await runs.metrics("wf", new Date(0))).runs.total).toBe(1);
+
+    const failing = withLiveUpdates(inner, { publish: async () => Promise.reject(new Error("redis fora")), subscribe: () => () => {} }, (e) => errors.push(e));
+    await failing.updateMeta("r1", { status: "succeeded" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(errors).toHaveLength(1);
+    expect(withLiveUpdates(inner, bus)).toBeDefined(); // onError padrão
+    await withLiveUpdates(inner, { publish: async () => Promise.reject(new Error("x")), subscribe: () => () => {} }).updateMeta("r1", { attempts: 1 });
   });
 });

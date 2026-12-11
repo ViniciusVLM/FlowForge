@@ -5,7 +5,9 @@ import {
   createBackoffStrategy,
   createDeadLetterQueue,
   QUEUE_NAMES,
+  withLiveUpdates,
   type BackoffPolicy,
+  type RunEventBus,
   type RunStore,
   type WorkflowStore,
 } from "@flowforge/queue";
@@ -26,7 +28,9 @@ export interface FlowForgeWorkerOptions {
   readonly logger: Logger;
   readonly executors?: ExecutorRegistry;
   readonly maxNodeConcurrency?: number;
-  readonly onEvent?: (runId: string, event: RunEvent) => void;
+  readonly onEvent?: (runId: string, event: RunEvent, workflowId: string) => void;
+  /** Tempo real: publica eventos de nós e mudanças de status (o canvas acompanha ao vivo). */
+  readonly events?: RunEventBus;
   /** Para testes: aleatoriedade do jitter. */
   readonly random?: () => number;
 }
@@ -44,14 +48,23 @@ export interface FlowForgeWorker {
 export const createFlowForgeWorker = (options: FlowForgeWorkerOptions): FlowForgeWorker => {
   const { connection, prefix, logger } = options;
   const deadLetterQueue = createDeadLetterQueue(connection, prefix);
+  const { events } = options;
+  const reportLiveError = (error: unknown): void => logger.warn({ err: error }, "falha ao publicar evento em tempo real");
+  const onEvent =
+    events === undefined
+      ? options.onEvent
+      : (runId: string, event: RunEvent, workflowId: string): void => {
+          options.onEvent?.(runId, event, workflowId);
+          events.publish({ type: "run.event", runId, workflowId, event }).catch(reportLiveError);
+        };
   const deps: ProcessorDeps = {
-    runs: options.runs,
+    runs: events === undefined ? options.runs : withLiveUpdates(options.runs, events, reportLiveError),
     workflows: options.workflows,
     deadLetters: new BullDeadLetterQueue(deadLetterQueue),
     logger,
     ...(options.executors === undefined ? {} : { executors: options.executors }),
     ...(options.maxNodeConcurrency === undefined ? {} : { maxNodeConcurrency: options.maxNodeConcurrency }),
-    ...(options.onEvent === undefined ? {} : { onEvent: options.onEvent }),
+    ...(onEvent === undefined ? {} : { onEvent }),
   };
 
   const worker = new Worker<RunJobData, RunOutcome>(

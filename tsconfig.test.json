@@ -27,5 +27,8 @@
     "apps/*/test/**/*.ts",
     "vitest.config.ts",
     "test-support/**/*.ts"
+  ],
+  "exclude": [
+    "apps/web/**"
   ]
 }

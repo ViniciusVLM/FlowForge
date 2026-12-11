@@ -8,6 +8,7 @@ import {
   webhookRoutesOf,
   type CronScheduler,
   type DeadLetterQueue,
+  type RunEventBus,
   type RunQueue,
   type RunStore,
   type WorkflowStore,
@@ -25,6 +26,7 @@ import {
 } from "@flowforge/shared";
 import { z } from "zod";
 import { ApiError, errorBody } from "./errors.js";
+import { registerLive, type LiveOptions } from "./live.js";
 
 export interface ApiDeps {
   readonly workflows: WorkflowStore;
@@ -39,6 +41,9 @@ export interface ApiDeps {
   /** Verificação de dependências para `/health` (ex.: PING no Redis). */
   readonly healthCheck?: () => Promise<boolean>;
   readonly logger?: FastifyServerOptions["logger"];
+  /** Tempo real (WebSocket em `/ws`). Sem barramento, o endpoint existe mas não transmite eventos. */
+  readonly events?: RunEventBus;
+  readonly live?: LiveOptions;
 }
 
 const RunRequestSchema = z
@@ -121,6 +126,8 @@ export const buildApp = (deps: ApiDeps): FastifyInstance => {
     request.log.error({ err: error }, "erro inesperado");
     return reply.status(500).send(errorBody("INTERNAL_ERROR", "Erro interno"));
   });
+
+  registerLive(app, deps.events, deps.live);
 
   app.setNotFoundHandler((request, reply) =>
     reply.status(404).send(errorBody("NOT_FOUND", `Rota não encontrada: ${request.method} ${request.url}`)),

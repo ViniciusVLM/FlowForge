@@ -2,13 +2,14 @@
 
 Engine open-source de orquestração e automação de workflows (estilo n8n + Airflow).
 
-> **Status: Fase 3 — Banco & Replay.** Canvas visual, IA e observabilidade chegam nas fases seguintes.
+> **Status: Fase 4 — Canvas visual.** IA e observabilidade chegam nas fases seguintes.
 
 ## Estrutura
 
 ```
 flowforge/
 ├── apps/
+│   ├── web/              # Editor visual (React + Vite + Tailwind + React Flow) com execução ao vivo
 │   ├── api/              # API REST (Fastify): workflows, execuções, webhooks, Cron, DLQ
 │   ├── worker/           # Worker BullMQ: executa fluxos, retry com backoff, DLQ
 │   └── cli/              # CLI: valida e executa workflows JSON localmente
@@ -34,6 +35,7 @@ pnpm typecheck       # tsc estrito em src + testes
 pnpm build           # emite dist/ de todos os pacotes (project references)
 pnpm infra:up        # sobe PostgreSQL e Redis (cp .env.example .env para customizar)
 pnpm demo            # build + executa o exemplo paralelo
+pnpm web             # editor visual em http://localhost:5173 (precisa de pnpm api e pnpm worker)
 ```
 
 ## CLI
@@ -97,6 +99,7 @@ cliente ──HTTP──▶ API (Fastify) ──valida, registra, enfileira─�
 | `GET /runs?workflowId=&limit=` · `GET /runs/:id` | Estado da execução e de cada nó (status, saída, erro, duração) |
 | `GET /schedules` | Agendamentos Cron ativos e o próximo disparo |
 | `GET /dlq` · `POST /dlq/:runId/retry` · `DELETE /dlq/:runId` | Inspeciona, reprocessa ou descarta falhas definitivas |
+| `GET /ws` (WebSocket) | Tempo real: assine `workflow:<id>`, `run:<id>` ou `*` (Fase 4) |
 
 ```bash
 curl -X POST localhost:3000/workflows -H 'content-type: application/json' -d @meu-fluxo.json
@@ -165,14 +168,47 @@ pnpm db:generate   # gera uma nova migração após alterar packages/db/src/sche
 
 ### Testes de falha simulada
 
-`apps/worker/test/e2e.int.test.ts` sobe a API, dois workers e uma API externa HTTP instável contra um Redis real e prova que:
+`apps/worker/test/e2e.int.test.ts` sobe a API, dois workers e uma API externa HTTP instável contra Redis e PostgreSQL reais e prova que:
 
 - uma API que cai 2× (503) se recupera com backoff, e o nó anterior **não** é chamado de novo;
 - uma API fora do ar esgota as tentativas, cai na DLQ e, depois de voltar, o reprocessamento termina sem refazer o início;
 - um 404 vai direto para a DLQ, com uma única tentativa;
 - 40 webhooks simultâneos são divididos entre os dois workers sem perder nenhum;
 - o Cron dispara execuções e some junto com o workflow;
-- um nó com URL errada falha (404); depois da correção, numa nova versão, o replay a partir dele termina sem chamar de novo os passos anteriores. Os logs por tentativa e as métricas refletem as duas execuções.
+- um nó com URL errada falha (404); depois da correção, numa nova versão, o replay a partir dele termina sem chamar de novo os passos anteriores. Os logs por tentativa e as métricas refletem as duas execuções;
+- um cliente WebSocket acompanha cada passo enquanto o worker executa, com os status `queued → running → succeeded` na ordem.
+
+## Fase 4: editor visual com execução ao vivo
+
+```bash
+pnpm infra:up && pnpm build
+pnpm api        # terminal 1
+pnpm worker     # terminal 2
+pnpm web        # terminal 3 → http://localhost:5173
+```
+
+O Vite repassa `/api/*` (inclusive o WebSocket) para a API em `127.0.0.1:3000`, então o navegador fala com uma origem só e não há CORS. Para outra porta, use `FLOWFORGE_API_URL=http://127.0.0.1:4000 pnpm web`.
+
+**No editor:**
+- Arraste passos da paleta (ou clique neles) e conecte as saídas às entradas. A condição tem duas saídas, Sim e Não. Conexões que fechariam um ciclo, ou que chegam em um gatilho, são recusadas ainda durante o arraste.
+- A validação roda a cada mudança com as mesmas regras do servidor: o schema Zod compartilhado e o motor de DAG (ciclos, passos soltos, handles da condição). Problemas aparecem no passo e no topo.
+- "Organizar" alinha o grafo em colunas, uma por etapa do plano de execução. Passos da mesma coluna rodam em paralelo.
+- Salvar cria uma nova versão. A aba Versões mostra o histórico e restaura qualquer versão (como uma versão nova).
+- Executar mostra cada passo acontecendo no canvas: o passo em execução brilha, as arestas por onde os dados estão passando se movem e os ramos ignorados apagam. Clique em um passo para ver a entrada, a saída ou o erro de cada execução.
+- "Reexecutar a partir daqui" faz o Time-Travel Replay: corrija o passo, salve e reexecute sem repetir o que já deu certo.
+- Execuções disparadas por fora (webhook, Cron, outra aba) também aparecem ao vivo no canvas de quem está com o workflow aberto.
+- "Abrir exemplo" carrega um fluxo de aprovação de pedido que roda sem nenhuma API externa: ramos paralelos com esperas, uma condição e dois desfechos.
+
+**Como o tempo real funciona:**
+
+```
+Worker ──eventos de nó + status──▶ Redis Pub/Sub (<prefix>:live) ──▶ cada API ──WebSocket /ws──▶ navegador
+```
+
+- O worker publica cada evento do runner (passo iniciou, concluiu, falhou, foi ignorado ou reaproveitado). Toda mudança de status de uma execução também é publicada, pelo decorador `withLiveUpdates` do RunStore.
+- Cada instância da API assina o canal e entrega a cada conexão só os canais que ela pediu. Com várias APIs atrás de um balanceador, todas recebem tudo.
+- O tempo real é "melhor esforço": se uma mensagem se perde, a execução não é afetada. O navegador reconecta com backoff, reassina os canais e se ressincroniza pelo REST, ficando com o estado mais avançado de cada passo.
+- As mensagens do cliente são validadas com Zod (canal com formato fixo, até 50 canais por conexão, 16 KB por mensagem). Conexões que não respondem ao ping são encerradas.
 
 ## `@flowforge/shared`
 

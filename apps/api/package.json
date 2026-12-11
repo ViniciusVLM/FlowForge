@@ -14,11 +14,15 @@
     "start": "node dist/main.js"
   },
   "dependencies": {
+    "@fastify/websocket": "^11.3.8",
     "@flowforge/core": "workspace:*",
+    "@flowforge/db": "workspace:*",
     "@flowforge/queue": "workspace:*",
     "@flowforge/shared": "workspace:*",
     "fastify": "^5.12.8",
-    "zod": "^4.6.7",
-    "@flowforge/db": "workspace:*"
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.2"
   }
 }
