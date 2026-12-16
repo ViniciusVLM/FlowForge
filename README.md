@@ -2,6 +2,8 @@
 
 Engine open-source de orquestração e automação de workflows, no espírito do n8n e do Airflow: desenhe o fluxo num canvas, execute em workers distribuídos e reexecute a partir de qualquer passo.
 
+![Execução ao vivo no editor do FlowForge: os passos acendem conforme o worker executa, com os ramos paralelos rodando juntos](docs/media/execucao-ao-vivo.gif)
+
 - **Editor visual** com validação a cada mudança e execução ao vivo no canvas.
 - **Motor de DAG** com detecção de ciclos, ramos paralelos e condições.
 - **Execução resiliente:** fila, retry com backoff que retoma do passo que falhou, Dead Letter Queue, webhooks e Cron.
@@ -9,6 +11,48 @@ Engine open-source de orquestração e automação de workflows, no espírito do
 - **Versionamento:** cada gravação é uma versão imutável, com rollback.
 - **IA:** nó de LLM dentro do fluxo e geração de workflows a partir de texto.
 - **Observabilidade:** logs correlacionados, métricas Prometheus, traces OpenTelemetry e painel Grafana pronto.
+
+## Em ação
+
+### Editor visual
+
+Paleta de passos à esquerda, canvas no centro e, à direita, o plano de execução calculado pelo motor de DAG (passos na mesma etapa rodam em paralelo).
+
+![Editor com o fluxo de aprovação de pedido e o plano de execução em 5 etapas](docs/media/editor.png)
+
+A validação roda a cada mudança com as mesmas regras do servidor. Um passo solto, um ciclo ou uma condição sem saída aparecem no próprio canvas antes de executar.
+
+![Validação apontando um passo que não é alcançável a partir de nenhum gatilho](docs/media/validacao.png)
+
+### Entrada e saída de cada passo
+
+Clique em um passo para ver a entrada já interpolada, a saída e a duração de cada execução, gravadas no PostgreSQL.
+
+![Painel de execução mostrando a entrada e a saída do passo Montar resumo](docs/media/inspecionar-passo.png)
+
+### Time-Travel Replay
+
+O pedido chega sem o campo `itens` e o passo "Montar resumo" falha (a execução vai para a DLQ). O passo é corrigido, salvo como v2 e reexecutado a partir dali: as esperas de estoque e frete não rodam de novo, os dados delas são reaproveitados da execução anterior.
+
+![Falha em um passo, correção no inspetor e reexecução a partir dele reaproveitando os passos anteriores](docs/media/time-travel-replay.gif)
+
+### Versionamento
+
+Cada gravação é uma versão imutável. Restaurar uma versão antiga cria uma versão nova, então nada se perde.
+
+![Aba Versões com o histórico v1 e v2 e o botão Restaurar](docs/media/versoes.png)
+
+### Gerar com IA (Prompt-to-Workflow)
+
+Descreva o fluxo em português: o grafo volta validado pelo schema Zod e pelo motor de DAG e abre no canvas para revisão, aqui com um nó `ai.llm` que classifica o lead com saída JSON estruturada.
+
+![Diálogo Gerar com IA criando um fluxo de triagem de leads com webhook, HTTP, nó de LLM e condição](docs/media/gerar-com-ia.gif)
+
+### API documentada
+
+A referência OpenAPI 3.1 em `/docs` é gerada dos mesmos schemas que validam as requisições.
+
+![Swagger UI da FlowForge API em /docs](docs/media/api-docs.png)
 
 ## Começando
 
