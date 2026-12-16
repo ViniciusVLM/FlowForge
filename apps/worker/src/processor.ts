@@ -7,7 +7,7 @@ import {
   type RunEvent,
   type RunResult,
 } from "@flowforge/core";
-import type { AttemptOutcome, RunMetrics } from "@flowforge/observability";
+import { traceAttempt, type AttemptOutcome, type AttemptSpan, type RunMetrics } from "@flowforge/observability";
 import { checkpointOf, type DeadLetterQueue, type RunStore, type WorkflowStore } from "@flowforge/queue";
 import {
   RunJobDataSchema,
@@ -93,21 +93,27 @@ const errorMessage = (error: unknown): string => (error instanceof Error ? error
  *   Letter Queue com o motivo, e a execução fica `failed` (reprocessável pela API).
  * - **Idempotência:** um job entregue de novo para uma execução já concluída não reexecuta nada.
  */
-export const processRunJob = async (job: RunJob, deps: ProcessorDeps, signal?: AbortSignal): Promise<RunOutcome> => {
+export const processRunJob = (job: RunJob, deps: ProcessorDeps, signal?: AbortSignal): Promise<RunOutcome> => {
   const startedAt = performance.now();
-  const report = (outcome: AttemptOutcome): void => deps.metrics?.attemptFinished(outcome, performance.now() - startedAt);
-  try {
-    const outcome = await runAttempt(job, deps, signal);
-    report("succeeded");
-    return outcome;
-  } catch (error) {
-    if (error instanceof UnrecoverableError) report("dead_lettered");
-    else report(error instanceof RetryableRunError && job.attemptsMade + 1 < (job.opts.attempts ?? 1) ? "retrying" : "error");
-    throw error;
-  }
+  const traceparent = RunJobDataSchema.safeParse(job.data).data?.traceparent;
+  return traceAttempt(traceparent, { "flowforge.attempt": job.attemptsMade + 1 }, async (span) => {
+    const report = (result: AttemptOutcome): void => {
+      deps.metrics?.attemptFinished(result, performance.now() - startedAt);
+      span.setAttributes({ "flowforge.outcome": result });
+    };
+    try {
+      const outcome = await runAttempt(job, deps, span, signal);
+      report("succeeded");
+      return outcome;
+    } catch (error) {
+      if (error instanceof UnrecoverableError) report("dead_lettered");
+      else report(error instanceof RetryableRunError && job.attemptsMade + 1 < (job.opts.attempts ?? 1) ? "retrying" : "error");
+      throw error;
+    }
+  });
 };
 
-const runAttempt = async (job: RunJob, deps: ProcessorDeps, signal?: AbortSignal): Promise<RunOutcome> => {
+const runAttempt = async (job: RunJob, deps: ProcessorDeps, span: AttemptSpan, signal?: AbortSignal): Promise<RunOutcome> => {
   const now = deps.now ?? (() => new Date());
   const logger = deps.logger ?? silentLogger;
   const attempt = job.attemptsMade + 1;
@@ -132,6 +138,7 @@ const runAttempt = async (job: RunJob, deps: ProcessorDeps, signal?: AbortSignal
   }
   const data = parsed.data;
   const runId = runIdForJob(data, job.id);
+  span.setAttributes({ "flowforge.run_id": runId, "flowforge.workflow_id": data.workflowId, "flowforge.trigger_kind": data.triggerKind });
   /** Contexto de toda linha de log desta tentativa; `requestId` liga à requisição HTTP de origem. */
   const log = {
     ...(data.requestId === undefined ? {} : { requestId: data.requestId }),
@@ -232,11 +239,12 @@ const runAttempt = async (job: RunJob, deps: ProcessorDeps, signal?: AbortSignal
       persistenceError ??= error;
     });
   };
+  const nodeTypeOf = (nodeId: string): string => plan.value.graph.nodes.get(nodeId)?.type ?? "desconhecido";
   const started = new Map<string, { input: unknown; at: number }>();
   const finish = (nodeId: string, at: number, durationMs: number, result: { output?: unknown; error?: NodeState["error"] }): void => {
     const begin = started.get(nodeId);
     const status = result.error === undefined ? "succeeded" : "failed";
-    const nodeType = plan.value.graph.nodes.get(nodeId)?.type ?? "desconhecido";
+    const nodeType = nodeTypeOf(nodeId);
     deps.metrics?.nodeFinished(nodeType, status, durationMs);
     // Entradas e saídas ficam no banco (GET /runs/:id/executions), nunca no log.
     if (result.error === undefined) logger.debug({ ...log, nodeId, nodeType, durationMs }, "nó concluído");
@@ -272,14 +280,17 @@ const runAttempt = async (job: RunJob, deps: ProcessorDeps, signal?: AbortSignal
     switch (event.type) {
       case "node.started":
         started.set(event.nodeId, { input: event.input, at: event.at });
+        span.nodeStarted({ id: event.nodeId, type: nodeTypeOf(event.nodeId) }, event.at);
         enqueueWrite(() =>
           deps.runs.putNodes(runId, { [event.nodeId]: { status: "running", startedAt: event.at, input: event.input, attempt } }),
         );
         break;
       case "node.succeeded":
+        span.nodeFinished(event.nodeId, event.at);
         finish(event.nodeId, event.at, event.durationMs, { output: event.output });
         break;
       case "node.failed":
+        span.nodeFinished(event.nodeId, event.at, event.error);
         finish(event.nodeId, event.at, event.durationMs, { error: event.error });
         break;
       default:

@@ -8,6 +8,7 @@ import {
   instrumentLlm,
   redisCheck,
   startObservabilityServer,
+  startTracing,
   type ObservabilityServer,
 } from "@flowforge/observability";
 import { createRedisConnection, loadConfig, RedisRunEventBus } from "@flowforge/queue";
@@ -17,6 +18,12 @@ const config = loadConfig();
 const ai = createAiRuntime(loadAiConfig());
 const logger = createLogger({ service: "flowforge-worker", level: config.LOG_LEVEL });
 const metrics = createWorkerMetrics();
+const tracing = startTracing({
+  service: "flowforge-worker",
+  endpoint: config.OTEL_EXPORTER_OTLP_ENDPOINT,
+  sampleRatio: config.TRACING_SAMPLE_RATIO,
+  onWarning: (message) => logger.warn({ message }, "problema no envio de traces"),
+});
 const connection = createRedisConnection(config.REDIS_URL, { forWorker: true });
 const database = createDatabase(config.DATABASE_URL, { max: config.DATABASE_POOL_MAX });
 
@@ -42,7 +49,7 @@ const { worker, close } = createFlowForgeWorker({
 
 worker.on("ready", () =>
   logger.info(
-    { concurrency: config.WORKER_CONCURRENCY, prefix: config.FLOWFORGE_PREFIX, ai: ai.configured ? ai.provider.name : "desligada" },
+    { tracing: tracing.enabled, concurrency: config.WORKER_CONCURRENCY, prefix: config.FLOWFORGE_PREFIX, ai: ai.configured ? ai.provider.name : "desligada" },
     "worker pronto",
   ),
 );
@@ -83,6 +90,7 @@ const shutdown = (signal: string): void => {
     .then((server) => server?.close())
     .then(() => connection.quit())
     .then(() => database.close())
+    .then(() => tracing.shutdown())
     .then(() => process.exit(0))
     .catch((error: unknown) => {
       logger.error({ err: error }, "erro ao encerrar");

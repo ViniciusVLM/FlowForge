@@ -22,6 +22,9 @@ export type TriggerKind = z.infer<typeof TriggerKindSchema>;
  */
 export const RequestIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/, { message: "Id de requisição inválido" });
 
+/** Cabeçalho `traceparent` do W3C Trace Context. */
+export const TraceparentSchema = z.string().regex(/^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/);
+
 /** Dados de um job na fila de execuções. */
 export const RunJobDataSchema = z.object({
   /** Ausente em jobs criados pelo agendador Cron: o worker deriva o id do job. */
@@ -31,6 +34,8 @@ export const RunJobDataSchema = z.object({
   triggerKind: TriggerKindSchema,
   /** Requisição que originou a execução. Ausente em jobs do Cron. */
   requestId: RequestIdSchema.optional(),
+  /** Contexto W3C do trace de origem, para o worker continuar o mesmo trace. */
+  traceparent: TraceparentSchema.optional(),
   /** Usado só quando o worker precisa criar o registro da execução (jobs do Cron). */
   payload: z.unknown().optional(),
 });

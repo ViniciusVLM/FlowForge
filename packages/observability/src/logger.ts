@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { pino, stdSerializers, type DestinationStream, type Logger as PinoLogger, type LoggerOptions } from "pino";
 import { RequestIdSchema } from "@flowforge/shared";
 import { redact, redactText, redactUrl } from "./redact.js";
+import { activeTraceFields } from "./tracing.js";
 
 /** Cabeçalho que liga a requisição HTTP aos logs do worker. */
 export const REQUEST_ID_HEADER = "x-request-id";
@@ -28,6 +29,7 @@ const serializeError = (error: unknown): unknown =>
 export const loggerOptions = (config: LoggerConfig): LoggerOptions => ({
   name: config.service,
   level: config.level,
+  mixin: activeTraceFields,
   formatters: { log: (fields) => redact(fields) as Record<string, unknown> },
   serializers: {
     err: serializeError,

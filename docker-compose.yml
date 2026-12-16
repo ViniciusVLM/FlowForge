@@ -68,6 +68,16 @@ services:
       - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafana-data:/var/lib/grafana
 
+  # Recebe os traces em OTLP/HTTP (4318) e guarda em memória: some ao reiniciar.
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    container_name: flowforge-jaeger
+    profiles: ["observability"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${JAEGER_PORT:-16686}:16686"
+      - "127.0.0.1:${OTLP_PORT:-4318}:4318"
+
 volumes:
   prometheus-data:
   grafana-data:

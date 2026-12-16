@@ -10,7 +10,8 @@ import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Redis } from "ioredis";
 import { PgRunStore, PgWorkflowStore } from "@flowforge/db";
-import { createApiMetrics, createWorkerMetrics } from "@flowforge/observability";
+import { createApiMetrics, createWorkerMetrics, startTracing } from "@flowforge/observability";
+import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace";
 import {
   BullCronScheduler,
   BullDeadLetterQueue,
@@ -264,6 +265,40 @@ describe.skipIf(!available)("Fases 2 e 3 ponta a ponta (Redis + PostgreSQL reais
     const api = (await app.inject("/metrics")).body;
     expect(api).toMatch(/flowforge_queue_jobs\{queue="dead-letter",state="waiting"\} [1-9]/);
     expect(api).toMatch(/flowforge_queue_jobs\{queue="runs",state="waiting"\} \d+/);
+  });
+
+  it("tracing: um único trace liga o webhook, cada tentativa e cada nó através do Redis", async () => {
+    const exporter = new InMemorySpanExporter();
+    const tracing = startTracing({ service: "e2e", processor: new SimpleSpanProcessor({ exporter }) });
+    try {
+      await register(pipeline("traced", "/traced"));
+      external.set("/traced/notify", [503, 200]);
+      const res = await app.inject({ method: "POST", url: "/webhooks/traced", payload: { pedido: 1 } });
+      const runId = res.json().runId as string;
+      await waitForRun(runId, settled);
+
+      const request = exporter.getFinishedSpans().find((span) => span.name === "POST /webhooks/*");
+      const traceId = request?.spanContext().traceId;
+      // O span da tentativa fecha logo depois de o status final ser gravado.
+      const attemptsOf = () => exporter.getFinishedSpans().filter((span) => span.spanContext().traceId === traceId && span.name === "run.attempt");
+      await expect.poll(() => attemptsOf().length).toBe(2);
+
+      const attempts = attemptsOf();
+      for (const attempt of attempts) {
+        expect(attempt.parentSpanContext?.spanId).toBe(request?.spanContext().spanId);
+        expect(attempt.attributes["flowforge.run_id"]).toBe(runId);
+      }
+      expect(attempts.map((attempt) => attempt.attributes["flowforge.outcome"])).toEqual(["retrying", "succeeded"]);
+      const nodesOf = (index: number) =>
+        exporter
+          .getFinishedSpans()
+          .filter((span) => span.parentSpanContext?.spanId === attempts[index]?.spanContext().spanId)
+          .map((span) => span.attributes["flowforge.node_id"]);
+      expect(nodesOf(0)).toEqual(["hook", "orders", "notify"]);
+      expect(nodesOf(1)).toEqual(["notify", "summary"]); // o resto veio do checkpoint
+    } finally {
+      await tracing.shutdown();
+    }
   });
 
   it("carga: 40 webhooks simultâneos distribuídos entre dois workers, nenhum perdido", async () => {

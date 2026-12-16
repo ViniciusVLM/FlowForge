@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import swagger from "@fastify/swagger";
+import swaggerUi from "@fastify/swagger-ui";
 import Fastify, { LogController, type FastifyInstance, type FastifyRequest, type FastifyServerOptions } from "fastify";
 import { generateWorkflow } from "@flowforge/ai";
 import { LlmError, planReplay, validateWorkflow, type LlmErrorCode, type LlmProvider } from "@flowforge/core";
@@ -6,8 +8,10 @@ import {
   checkHealth,
   REQUEST_ID_HEADER,
   resolveRequestId,
+  startRequestSpan,
   type ApiMetrics,
   type HealthChecks,
+  type RequestSpan,
 } from "@flowforge/observability";
 import {
   normalizeWebhookPath,
@@ -32,9 +36,20 @@ import {
   type Workflow,
   type WorkflowNode,
 } from "@flowforge/shared";
-import { z } from "zod";
+import type { z } from "zod";
+import {
+  ExecutionsQuerySchema,
+  GenerateRequestSchema,
+  LimitQuerySchema,
+  MetricsQuerySchema,
+  ReplayRequestSchema,
+  RollbackRequestSchema,
+  RunRequestSchema,
+  VersionParamSchema,
+} from "./contract.js";
 import { ApiError, errorBody } from "./errors.js";
 import { registerLive, type LiveOptions } from "./live.js";
+import { buildOpenApiDocument } from "./openapi.js";
 
 export interface ApiDeps {
   readonly workflows: WorkflowStore;
@@ -51,6 +66,8 @@ export interface ApiDeps {
   /** Sem métricas, `/metrics` não existe. */
   readonly metrics?: ApiMetrics;
   readonly logger?: FastifyServerOptions["logger"];
+  /** Documentação navegável em `/docs` (e o JSON em `/docs/json`). Padrão: desligada. */
+  readonly docs?: boolean;
   /** Tempo real (WebSocket em `/ws`). Sem barramento, o endpoint existe mas não transmite eventos. */
   readonly events?: RunEventBus;
   readonly live?: LiveOptions;
@@ -66,11 +83,6 @@ export interface AiDeps {
   readonly model: string;
   readonly maxAttempts?: number;
 }
-
-const GenerateRequestSchema = z.object({
-  prompt: z.string().trim().min(3, { message: "Descreva o workflow (mínimo de 3 caracteres)" }).max(4000),
-  model: z.string().trim().min(1).max(100).optional(),
-});
 
 /** Status HTTP de cada falha do provedor de LLM (o código estável vai em `details.llmCode`). */
 const LLM_ERROR_STATUS: Record<LlmErrorCode, number> = {
@@ -89,30 +101,6 @@ const LLM_ERROR_STATUS: Record<LlmErrorCode, number> = {
   TRUNCATED: 422,
   INVALID_OUTPUT: 502,
 };
-
-const RunRequestSchema = z
-  .object({
-    triggerId: IdentifierSchema.optional(),
-    payload: z.unknown().optional(),
-  })
-  .default({});
-
-const ReplayRequestSchema = z.object({
-  fromNodeId: IdentifierSchema,
-  /** Versão do workflow a usar: "latest" (padrão, a corrigida) ou um número específico. */
-  version: z.union([z.literal("latest"), z.number().int().positive()]).default("latest"),
-});
-
-const RollbackRequestSchema = z.object({ version: z.number().int().positive() });
-
-const MetricsQuerySchema = z.object({ days: z.coerce.number().int().min(1).max(365).default(7) });
-
-const ExecutionsQuerySchema = z.object({ nodeId: IdentifierSchema.optional() });
-
-const LimitQuerySchema = z.object({
-  limit: z.coerce.number().int().min(1).max(500).default(50),
-  workflowId: IdentifierSchema.optional(),
-});
 
 /** Cabeçalhos que não devem vazar para o payload (e daí para logs e saídas de nós). */
 const SENSITIVE_HEADERS = new Set(["authorization", "cookie", "proxy-authorization", "x-api-key"]);
@@ -171,6 +159,33 @@ export const buildApp = (deps: ApiDeps): FastifyInstance => {
   app.addHook("onRequest", async (request, reply) => {
     reply.header(REQUEST_ID_HEADER, request.id);
   });
+
+  // Um span por requisição. O `preHandler` ativa o contexto só depois da leitura do corpo,
+  // que perderia o contexto assíncrono aberto antes dela.
+  const spans = new WeakMap<FastifyRequest, RequestSpan>();
+  app.addHook("onRequest", async (request) => {
+    const route = request.is404 ? undefined : request.routeOptions.url;
+    if (isProbe(route)) return;
+    const { traceparent } = request.headers;
+    spans.set(
+      request,
+      startRequestSpan({ method: request.method, route, requestId: request.id, traceparent: typeof traceparent === "string" ? traceparent : undefined }),
+    );
+  });
+  app.addHook("preHandler", (request, _reply, done) => {
+    const span = spans.get(request);
+    if (span === undefined) done();
+    else span.run(done);
+  });
+  app.addHook("onResponse", async (request, reply) => spans.get(request)?.end(reply.statusCode));
+
+  /** Correlação que viaja no job: o worker repete o id nos logs e continua o trace. */
+  const correlationOf = (request: FastifyRequest, runId: string) => {
+    const span = spans.get(request);
+    span?.setAttributes({ "flowforge.run_id": runId });
+    return { requestId: request.id, ...(span?.traceparent === undefined ? {} : { traceparent: span.traceparent }) };
+  };
+
   if (metrics !== undefined) {
     app.addHook("onResponse", async (request, reply) => {
       const route = request.is404 ? undefined : request.routeOptions.url;
@@ -195,6 +210,12 @@ export const buildApp = (deps: ApiDeps): FastifyInstance => {
   });
 
   registerLive(app, deps.events, deps.live);
+
+  if (deps.docs === true) {
+    // Os tipos do plugin só conhecem OpenAPI 3.0; o documento é 3.1.
+    app.register(swagger, { mode: "static", specification: { document: buildOpenApiDocument() as never } });
+    app.register(swaggerUi, { routePrefix: "/docs", uiConfig: { docExpansion: "list", defaultModelsExpandDepth: 0 } });
+  }
 
   app.setNotFoundHandler((request, reply) =>
     reply.status(404).send(errorBody("NOT_FOUND", `Rota não encontrada: ${request.method} ${request.url}`)),
@@ -303,7 +324,7 @@ export const buildApp = (deps: ApiDeps): FastifyInstance => {
     await deps.runs.create(meta, workflow);
     if (options.replay !== undefined) await deps.runs.putNodes(meta.id, options.replay.nodes);
     try {
-      await deps.queue.enqueue({ runId: meta.id, workflowId: workflow.id, triggerId, triggerKind, requestId: options.request.id });
+      await deps.queue.enqueue({ runId: meta.id, workflowId: workflow.id, triggerId, triggerKind, ...correlationOf(options.request, meta.id) });
     } catch (error) {
       await deps.runs.updateMeta(meta.id, {
         status: "failed",
@@ -370,7 +391,7 @@ export const buildApp = (deps: ApiDeps): FastifyInstance => {
   app.get("/workflows/:id/versions/:version", async (request) => {
     const params = request.params as { id: string; version: string };
     const id = parseParam(IdentifierSchema, params.id, "Id do workflow");
-    const version = parseParam(z.coerce.number().int().positive(), params.version, "Versão");
+    const version = parseParam(VersionParamSchema, params.version, "Versão");
     const workflow = await deps.workflows.getVersion(id, version);
     if (!workflow) throw new ApiError(404, "VERSION_NOT_FOUND", `Versão ${version} do workflow "${id}" não encontrada`);
     return { workflow };
@@ -583,7 +604,7 @@ export const buildApp = (deps: ApiDeps): FastifyInstance => {
 
     await deps.runs.updateMeta(runId, { status: "queued", deadLettered: false, error: undefined, attempts: 0, finishedAt: undefined });
     try {
-      await deps.queue.enqueue({ runId, workflowId: run.workflowId, triggerId: run.triggerId, triggerKind: run.triggerKind, requestId: request.id });
+      await deps.queue.enqueue({ runId, workflowId: run.workflowId, triggerId: run.triggerId, triggerKind: run.triggerKind, ...correlationOf(request, runId) });
     } catch (error) {
       await deps.runs.updateMeta(runId, { status: "failed", deadLettered: true, error: run.error, attempts: run.attempts });
       throw new ApiError(503, "QUEUE_UNAVAILABLE", `Fila de execuções indisponível: ${error instanceof Error ? error.message : String(error)}`);

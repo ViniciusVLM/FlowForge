@@ -24,6 +24,12 @@ export const RuntimeConfigSchema = z.object({
   RUN_BACKOFF_MAX_MS: intFromEnv(60_000, 1, 86_400_000),
   /** Fração aleatória removida do atraso (0 = sem jitter, 1 = "full jitter"). */
   RUN_BACKOFF_JITTER: z.coerce.number().min(0).max(1).default(0.2),
+  /** Coletor OTLP/HTTP dos traces (ex.: http://localhost:4318). Vazio = tracing desligado. */
+  OTEL_EXPORTER_OTLP_ENDPOINT: z.preprocess((value) => (value === "" ? undefined : value), z.url({ protocol: /^https?$/ }).optional()),
+  /** Fração dos traces gravados (0 a 1). */
+  TRACING_SAMPLE_RATIO: z.coerce.number().min(0).max(1).default(1),
+  /** Documentação navegável da API em /docs. */
+  API_DOCS: z.enum(["true", "false"]).default("true"),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
 });
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createAiRuntime, loadAiConfig } from "@flowforge/ai";
 import { createDatabase, PgRunStore, PgWorkflowStore, runMigrations } from "@flowforge/db";
-import { createApiMetrics, instrumentLlm, loggerOptions, redisCheck } from "@flowforge/observability";
+import { createApiMetrics, instrumentLlm, loggerOptions, redisCheck, startTracing } from "@flowforge/observability";
 import {
   BullCronScheduler,
   BullDeadLetterQueue,
@@ -17,6 +17,12 @@ import {
 import { buildApp } from "./app.js";
 
 const config = loadConfig();
+const tracing = startTracing({
+  service: "flowforge-api",
+  endpoint: config.OTEL_EXPORTER_OTLP_ENDPOINT,
+  sampleRatio: config.TRACING_SAMPLE_RATIO,
+  onWarning: (message) => app.log.warn({ message }, "problema no envio de traces"),
+});
 const ai = createAiRuntime(loadAiConfig());
 const redis = createRedisConnection(config.REDIS_URL);
 /** Conexão exclusiva para o modo SUBSCRIBE do Pub/Sub (tempo real). */
@@ -45,6 +51,7 @@ const app = buildApp({
   maxAttempts: config.RUN_MAX_ATTEMPTS,
   healthChecks: { redis: redisCheck(redis), postgres: () => database.pool.query("select 1") },
   metrics,
+  docs: config.API_DOCS === "true",
   logger: loggerOptions({ service: "flowforge-api", level: config.LOG_LEVEL }),
   ai: { provider: instrumentLlm(ai.provider, metrics), configured: ai.configured, model: ai.config.LLM_MODEL },
 });
@@ -60,6 +67,7 @@ const shutdown = (signal: string): void => {
     .then(() => events.close())
     .then(() => Promise.all([redis.quit(), subscriber.quit()]))
     .then(() => database.close())
+    .then(() => tracing.shutdown())
     .then(() => process.exit(0))
     .catch((error: unknown) => {
       app.log.error({ err: error }, "erro ao encerrar");
@@ -74,6 +82,7 @@ try {
   await runMigrations(database.db);
   await events.start();
   await app.listen({ host: config.API_HOST, port: config.API_PORT });
+  app.log.info({ tracing: tracing.enabled, docs: config.API_DOCS === "true" }, "API pronta");
   if (ai.configured) app.log.info({ provider: ai.provider.name, model: ai.config.LLM_MODEL }, "camada de IA ativa");
   else app.log.warn("camada de IA desligada: defina ANTHROPIC_API_KEY para usar Prompt-to-Workflow e o nó ai.llm");
 } catch (error) {
