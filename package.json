@@ -9,9 +9,9 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "tsc -b packages/shared packages/core packages/queue packages/db apps/cli apps/api apps/worker",
-    "clean": "tsc -b packages/shared packages/core packages/queue packages/db apps/cli apps/api apps/worker --clean",
-    "typecheck": "tsc -b packages/shared packages/core packages/queue packages/db apps/cli apps/api apps/worker && tsc -p tsconfig.test.json && tsc -p apps/web",
+    "build": "tsc -b packages/shared packages/core packages/ai packages/queue packages/db apps/cli apps/api apps/worker",
+    "clean": "tsc -b packages/shared packages/core packages/ai packages/queue packages/db apps/cli apps/api apps/worker --clean",
+    "typecheck": "tsc -b packages/shared packages/core packages/ai packages/queue packages/db apps/cli apps/api apps/worker && tsc -p tsconfig.test.json && tsc -p apps/web",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",

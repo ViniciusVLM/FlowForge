@@ -38,6 +38,21 @@ export interface ReplayStarted extends StartedRun {
   readonly workflowVersion: number;
 }
 
+export interface AiStatus {
+  readonly enabled: boolean;
+  readonly provider: string | null;
+  readonly model: string | null;
+}
+
+export interface GeneratedWorkflow {
+  readonly workflow: Workflow;
+  readonly plan: { readonly layers: string[][]; readonly triggers: string[] };
+  /** Chamadas ao modelo (1 = acertou de primeira; mais = corrigiu problemas apontados pelo validador). */
+  readonly attempts: number;
+  readonly model: string;
+  readonly usage: { readonly inputTokens: number; readonly outputTokens: number };
+}
+
 const BASE = "/api";
 
 const request = async <T>(path: string, init: RequestInit = {}): Promise<T> => {
@@ -78,6 +93,9 @@ export const api = {
     request<{ executions: NodeExecution[] }>(`/runs/${encodeURIComponent(runId)}/executions${nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ""}`).then(
       (r) => r.executions,
     ),
+  aiStatus: () => request<AiStatus>("/ai/status"),
+  generateWorkflow: (prompt: string, signal?: AbortSignal) =>
+    request<GeneratedWorkflow>("/ai/workflows/generate", { method: "POST", body: json({ prompt }), ...(signal ? { signal } : {}) }),
   replay: (runId: string, fromNodeId: string) =>
     request<ReplayStarted>(`/runs/${encodeURIComponent(runId)}/replay`, { method: "POST", body: json({ fromNodeId }) }),
 };

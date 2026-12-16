@@ -17,7 +17,7 @@ export interface Toast {
   readonly text: string;
 }
 export type InspectorTab = "node" | "run" | "versions";
-type Busy = null | "loading" | "saving" | "running";
+type Busy = null | "loading" | "saving" | "running" | "generating";
 
 export interface EditorState {
   meta: WorkflowMeta;
@@ -42,11 +42,17 @@ export interface EditorState {
   toasts: Toast[];
   /** Incrementado para pedir ao canvas um "enquadrar tudo". */
   fitRequest: number;
+  /** Prompt-to-Workflow disponível na API (`null` = ainda não verificado). */
+  aiEnabled: boolean | null;
+  aiDialogOpen: boolean;
 
   init(): () => void;
   open(id: string): Promise<void>;
   newDraft(): void;
   loadSample(): void;
+  setAiDialog(open: boolean): void;
+  /** Gera um rascunho a partir de linguagem natural e o abre no canvas (sem salvar). */
+  generateFromPrompt(prompt: string, signal?: AbortSignal): Promise<boolean>;
   setMeta(patch: Partial<WorkflowMeta>): void;
   applyNodeChanges(changes: NodeChangeset<ForgeNode>): void;
   applyEdgeChanges(changes: EdgeChangeset<ForgeEdge>): void;
@@ -177,6 +183,8 @@ export const useEditor = create<EditorState>()((set, get) => {
     busy: null,
     toasts: [],
     fitRequest: 0,
+    aiEnabled: null,
+    aiDialogOpen: false,
 
     init: () => {
       socket = new LiveSocket({
@@ -191,6 +199,10 @@ export const useEditor = create<EditorState>()((set, get) => {
       });
       socket.connect();
       if (channel) socket.subscribe(channel);
+      api
+        .aiStatus()
+        .then((status) => set({ aiEnabled: status.enabled }))
+        .catch(() => set({ aiEnabled: false }));
       set({ busy: "loading" });
       api
         .listWorkflows()
@@ -266,6 +278,46 @@ export const useEditor = create<EditorState>()((set, get) => {
         payloadText: SAMPLE_PAYLOAD,
         fitRequest: state.fitRequest + 1,
       }));
+    },
+
+    setAiDialog: (open) => set({ aiDialogOpen: open }),
+
+    generateFromPrompt: async (prompt, signal) => {
+      set({ busy: "generating" });
+      try {
+        const generated = await api.generateWorkflow(prompt, signal);
+        const workflow = generated.workflow;
+        const { nodes, edges } = toFlow(workflow);
+        const meta: WorkflowMeta = { id: workflow.id, name: workflow.name, ...(workflow.description ? { description: workflow.description } : {}) };
+        follow(null);
+        set((state) => ({
+          meta,
+          nodes,
+          edges,
+          savedVersion: null,
+          dirty: true,
+          report: reportFor({ meta, nodes, edges }),
+          selectedNodeId: null,
+          run: null,
+          runs: [],
+          versions: [],
+          triggerId: workflow.nodes.find((node) => node.type === "trigger.manual")?.id ?? null,
+          payloadText: "{}",
+          inspectorTab: "node",
+          aiDialogOpen: false,
+          fitRequest: state.fitRequest + 1,
+        }));
+        const fixes = generated.attempts > 1 ? ` O validador pediu ${generated.attempts - 1} correção(ões) ao modelo.` : "";
+        get().toast(`Rascunho gerado com ${workflow.nodes.length} passos. Revise e salve.${fixes}`, "success");
+        return true;
+      } catch (error) {
+        if (signal?.aborted) return false;
+        if (error instanceof ApiRequestError && error.code === "AI_NOT_CONFIGURED") set({ aiEnabled: false });
+        get().toast(messageOf(error), "error");
+        return false;
+      } finally {
+        set({ busy: null });
+      }
     },
 
     setMeta: (patch) =>

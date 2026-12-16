@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from "fastify";
-import { planReplay, validateWorkflow } from "@flowforge/core";
+import { generateWorkflow } from "@flowforge/ai";
+import { LlmError, planReplay, validateWorkflow, type LlmErrorCode, type LlmProvider } from "@flowforge/core";
 import {
   normalizeWebhookPath,
   validateCronTriggers,
@@ -44,7 +45,41 @@ export interface ApiDeps {
   /** Tempo real (WebSocket em `/ws`). Sem barramento, o endpoint existe mas não transmite eventos. */
   readonly events?: RunEventBus;
   readonly live?: LiveOptions;
+  /** Camada de IA (Prompt-to-Workflow). Sem ela, as rotas `/ai/*` respondem 503. */
+  readonly ai?: AiDeps;
 }
+
+export interface AiDeps {
+  readonly provider: LlmProvider;
+  /** `false` = sem credenciais ou desligada: `/ai/status` informa e a geração responde 503. */
+  readonly configured: boolean;
+  /** Modelo padrão do Prompt-to-Workflow. */
+  readonly model: string;
+  readonly maxAttempts?: number;
+}
+
+const GenerateRequestSchema = z.object({
+  prompt: z.string().trim().min(3, { message: "Descreva o workflow (mínimo de 3 caracteres)" }).max(4000),
+  model: z.string().trim().min(1).max(100).optional(),
+});
+
+/** Status HTTP de cada falha do provedor de LLM (o código estável vai em `details.llmCode`). */
+const LLM_ERROR_STATUS: Record<LlmErrorCode, number> = {
+  NOT_CONFIGURED: 503,
+  AUTHENTICATION: 502,
+  PERMISSION_DENIED: 502,
+  BAD_REQUEST: 502,
+  NOT_FOUND: 502,
+  RATE_LIMITED: 429,
+  OVERLOADED: 503,
+  SERVER_ERROR: 503,
+  NETWORK: 503,
+  TIMEOUT: 504,
+  CANCELLED: 499,
+  REFUSAL: 422,
+  TRUNCATED: 422,
+  INVALID_OUTPUT: 502,
+};
 
 const RunRequestSchema = z
   .object({
@@ -413,6 +448,63 @@ export const buildApp = (deps: ApiDeps): FastifyInstance => {
     const payload = { body: request.body ?? null, query: request.query ?? {}, headers };
     const meta = await startRun(workflow, route.triggerId, "webhook", payload);
     return reply.status(202).send(accepted(meta));
+  });
+
+  // -------------------------------------------------------------------------
+  // IA: Prompt-to-Workflow
+  // -------------------------------------------------------------------------
+
+  app.get("/ai/status", async () => ({
+    enabled: deps.ai?.configured === true,
+    provider: deps.ai?.provider.name ?? null,
+    model: deps.ai?.model ?? null,
+  }));
+
+  /** Evita colisão com um workflow existente: `pedidos` → `pedidos_2`, `pedidos_3`… */
+  const freeWorkflowId = async (id: string): Promise<string> => {
+    if ((await deps.workflows.get(id)) === undefined) return id;
+    for (let suffix = 2; suffix < 1000; suffix += 1) {
+      const candidate = `${id.slice(0, 60)}_${suffix}`;
+      if ((await deps.workflows.get(candidate)) === undefined) return candidate;
+    }
+    return `${id.slice(0, 40)}_${newRunId().replaceAll("-", "").slice(0, 12)}`;
+  };
+
+  /**
+   * Gera (sem salvar) um workflow a partir de linguagem natural. A resposta já passou
+   * por Zod + validação do grafo; o editor abre o resultado no canvas para revisão.
+   */
+  app.post("/ai/workflows/generate", async (request, reply) => {
+    const body = parseBody(GenerateRequestSchema, request.body ?? {});
+    const ai = deps.ai;
+    if (ai === undefined || !ai.configured) {
+      throw new ApiError(503, "AI_NOT_CONFIGURED", "A camada de IA não está configurada: defina ANTHROPIC_API_KEY no .env da API");
+    }
+    // Se o cliente desistir (fechou a aba, cancelou), a chamada ao modelo é cancelada também.
+    const abort = new AbortController();
+    reply.raw.once("close", () => {
+      if (!reply.raw.writableFinished) abort.abort();
+    });
+    let result: Awaited<ReturnType<typeof generateWorkflow>>;
+    try {
+      result = await generateWorkflow(ai.provider, body.prompt, {
+        model: body.model ?? ai.model,
+        signal: abort.signal,
+        ...(ai.maxAttempts === undefined ? {} : { maxAttempts: ai.maxAttempts }),
+      });
+    } catch (error) {
+      if (error instanceof LlmError) {
+        throw new ApiError(LLM_ERROR_STATUS[error.code], error.code === "NOT_CONFIGURED" ? "AI_NOT_CONFIGURED" : "AI_PROVIDER_ERROR", error.message, {
+          llmCode: error.code,
+          retryable: error.retryable,
+        });
+      }
+      throw error;
+    }
+    if (!result.ok) throw new ApiError(422, result.error.code, result.error.message, result.error);
+    const generated = result.value;
+    const id = await freeWorkflowId(generated.workflow.id);
+    return { ...generated, workflow: { ...generated.workflow, id } };
   });
 
   app.get("/schedules", async () => ({ schedules: await deps.scheduler.list() }));

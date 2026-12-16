@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@fastify/websocket": "^11.3.8",
+    "@flowforge/ai": "workspace:*",
     "@flowforge/core": "workspace:*",
     "@flowforge/db": "workspace:*",
     "@flowforge/queue": "workspace:*",

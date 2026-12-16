@@ -1,0 +1,28 @@
+{
+  "name": "@flowforge/ai",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Camada de IA do FlowForge: provedor Claude (SDK oficial da Anthropic) para o nó ai.llm e Prompt-to-Workflow",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "tsc -b --clean"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.20.0",
+    "@flowforge/core": "workspace:*",
+    "@flowforge/shared": "workspace:*",
+    "zod": "^4.6.7"
+  }
+}

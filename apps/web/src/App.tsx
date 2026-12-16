@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { ReactFlowProvider, useReactFlow } from "@xyflow/react";
 import type { NodeType } from "@flowforge/shared";
+import { AiPromptDialog } from "./components/AiPromptDialog";
 import { Canvas } from "./components/Canvas";
 import { Inspector } from "./components/Inspector";
 import { Palette } from "./components/Palette";
@@ -64,6 +65,7 @@ export const App = () => {
         <TopBar />
         <Workspace />
       </div>
+      <AiPromptDialog />
       <Toasts />
     </ReactFlowProvider>
   );

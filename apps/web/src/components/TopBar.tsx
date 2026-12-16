@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, CircleAlert, LayoutGrid, LoaderCircle, Play, Plus, Save } from "lucide-react";
+import { Check, ChevronDown, CircleAlert, LayoutGrid, LoaderCircle, Play, Plus, Save, Sparkles } from "lucide-react";
 import { useEditor } from "../store";
 import { BrandMark } from "./icons";
 import { Button, cx, Kbd } from "./ui";
@@ -132,6 +132,8 @@ export const TopBar = () => {
   const save = useEditor((s) => s.save);
   const execute = useEditor((s) => s.execute);
   const arrange = useEditor((s) => s.arrange);
+  const aiEnabled = useEditor((s) => s.aiEnabled);
+  const openAi = useEditor((s) => s.setAiDialog);
 
   return (
     <header className="flex h-13 shrink-0 items-center gap-3 border-b border-seam bg-iron px-3">
@@ -148,6 +150,15 @@ export const TopBar = () => {
         <ValidationStatus />
         <LiveStatus />
         <span className="h-5 w-px bg-seam" />
+        <Button
+          variant="ghost"
+          icon={busy === "generating" ? <LoaderCircle size={15} className="animate-spin" /> : <Sparkles size={15} />}
+          onClick={() => openAi(true)}
+          disabled={aiEnabled !== true || (busy !== null && busy !== "generating")}
+          title={aiEnabled ? "Descrever o fluxo em português e gerar o grafo validado" : "IA desligada: defina ANTHROPIC_API_KEY no .env da API"}
+        >
+          Gerar com IA
+        </Button>
         <Button variant="ghost" icon={<LayoutGrid size={15} />} onClick={arrange} disabled={empty} title="Organizar em colunas pelas etapas do motor">
           Organizar
         </Button>

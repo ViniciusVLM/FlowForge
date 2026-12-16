@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, type DragEvent } from "react";
 import { Background, BackgroundVariant, Controls, MiniMap, ReactFlow, useNodesInitialized, useReactFlow, type NodeTypes } from "@xyflow/react";
-import { Blocks } from "lucide-react";
+import { Blocks, Sparkles } from "lucide-react";
 import type { NodeType } from "@flowforge/shared";
 import { NODE_TYPES } from "@flowforge/shared";
 import { specOf } from "../lib/catalog";
@@ -28,6 +28,8 @@ export const Canvas = () => {
   const addNode = useEditor((s) => s.addNode);
   const select = useEditor((s) => s.select);
   const loadSample = useEditor((s) => s.loadSample);
+  const aiEnabled = useEditor((s) => s.aiEnabled);
+  const openAi = useEditor((s) => s.setAiDialog);
   const flow = useReactFlow<ForgeNodeType, ForgeEdge>();
 
   // "Enquadrar tudo" depois que os nós foram medidos pelo React Flow (antes disso o
@@ -130,9 +132,16 @@ export const Canvas = () => {
             <Blocks className="mx-auto text-slag" size={28} />
             <h2 className="mt-3 text-[15px] font-semibold">Monte seu primeiro fluxo</h2>
             <p className="mt-1.5 text-[13px] text-ash">Arraste um gatilho da lista à esquerda e conecte os próximos passos. Ou comece por um exemplo que roda sem nenhuma API externa.</p>
-            <Button variant="primary" className="mt-4" onClick={loadSample}>
-              Abrir exemplo
-            </Button>
+            <div className="mt-4 flex justify-center gap-2">
+              <Button variant="primary" onClick={loadSample}>
+                Abrir exemplo
+              </Button>
+              {aiEnabled && (
+                <Button icon={<Sparkles size={15} />} onClick={() => openAi(true)}>
+                  Descrever com IA
+                </Button>
+              )}
+            </div>
           </div>
         </div>
       )}

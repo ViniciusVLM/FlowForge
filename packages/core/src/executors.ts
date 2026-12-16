@@ -1,6 +1,7 @@
 import type { NodeOfType, NodeType, WorkflowNode } from "@flowforge/shared";
 import { evaluateCondition } from "./expression.js";
 import { interpolate } from "./interpolation.js";
+import { createLlmExecutor, type LlmExecutorOptions } from "./llm.js";
 
 /** Contexto entregue a cada executor de nó. */
 export interface NodeExecutionContext<TNode extends WorkflowNode = WorkflowNode> {
@@ -17,7 +18,7 @@ export type NodeExecutor<TNode extends WorkflowNode = WorkflowNode> = (context: 
 
 export type ExecutorRegistry = { readonly [T in NodeType]?: NodeExecutor<NodeOfType<T>> };
 
-export type NodeExecutionErrorCode = "UNSUPPORTED_NODE_TYPE" | "HTTP_ERROR" | "INVALID_OUTPUT" | "CANCELLED";
+export type NodeExecutionErrorCode = "UNSUPPORTED_NODE_TYPE" | "HTTP_ERROR" | "LLM_ERROR" | "INVALID_OUTPUT" | "CANCELLED";
 
 /** Falha esperada na execução de um nó. `retryable` orientará o retry da Fase 2. */
 export class NodeExecutionError extends Error {
@@ -158,16 +159,22 @@ export const createHttpExecutor =
     return { status: response.status, headers: Object.fromEntries(response.headers), data } satisfies HttpOutput;
   };
 
-/**
- * Executores padrão da Fase 1. `ai.llm` chega na Fase 5: até lá, executá-lo
- * falha com `UNSUPPORTED_NODE_TYPE` (a validação do grafo continua funcionando).
- */
-export const createDefaultExecutors = (options: HttpExecutorOptions = {}): ExecutorRegistry => ({
+export interface DefaultExecutorsOptions extends HttpExecutorOptions {
+  /**
+   * Provedor de LLM para o nó `ai.llm`. Sem ele, executar `ai.llm` falha com
+   * `UNSUPPORTED_NODE_TYPE` (a validação do grafo continua funcionando).
+   */
+  readonly llm?: LlmExecutorOptions;
+}
+
+/** Executores nativos. `ai.llm` só é registrado quando há um provedor de LLM configurado. */
+export const createDefaultExecutors = (options: DefaultExecutorsOptions = {}): ExecutorRegistry => ({
   "trigger.manual": triggerExecutor,
   "trigger.webhook": triggerExecutor,
   "trigger.cron": triggerExecutor,
-  "action.http": createHttpExecutor(options),
+  "action.http": createHttpExecutor(options.fetch === undefined ? {} : { fetch: options.fetch }),
   "logic.condition": conditionExecutor,
   "transform.json": transformJsonExecutor,
   "utility.wait": waitExecutor,
+  ...(options.llm === undefined ? {} : { "ai.llm": createLlmExecutor(options.llm) }),
 });

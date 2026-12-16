@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createAiRuntime, loadAiConfig } from "@flowforge/ai";
 import { createDatabase, PgRunStore, PgWorkflowStore, runMigrations } from "@flowforge/db";
 import {
   BullCronScheduler,
@@ -14,6 +15,7 @@ import {
 import { buildApp } from "./app.js";
 
 const config = loadConfig();
+const ai = createAiRuntime(loadAiConfig());
 const redis = createRedisConnection(config.REDIS_URL);
 /** Conexão exclusiva para o modo SUBSCRIBE do Pub/Sub (tempo real). */
 const subscriber = createRedisConnection(config.REDIS_URL);
@@ -42,6 +44,7 @@ const app = buildApp({
     return redisOk && dbOk;
   },
   logger: { level: config.LOG_LEVEL, name: "flowforge-api" },
+  ai: { provider: ai.provider, configured: ai.configured, model: ai.config.LLM_MODEL },
 });
 
 let closing = false;
@@ -69,6 +72,8 @@ try {
   await runMigrations(database.db);
   await events.start();
   await app.listen({ host: config.API_HOST, port: config.API_PORT });
+  if (ai.configured) app.log.info({ provider: ai.provider.name, model: ai.config.LLM_MODEL }, "camada de IA ativa");
+  else app.log.warn("camada de IA desligada: defina ANTHROPIC_API_KEY para usar Prompt-to-Workflow e o nó ai.llm");
 } catch (error) {
   app.log.error({ err: error }, "falha ao iniciar a API");
   process.exit(1);

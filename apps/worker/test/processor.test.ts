@@ -1,6 +1,7 @@
 import { UnrecoverableError } from "bullmq";
 import { describe, expect, it } from "vitest";
-import { createDefaultExecutors } from "@flowforge/core";
+import { FakeLlmProvider } from "@flowforge/ai";
+import { createDefaultExecutors, LlmError } from "@flowforge/core";
 import { MemoryDeadLetterQueue, MemoryRunStore, MemoryWorkflowStore, type RunStore } from "@flowforge/queue";
 import { WorkflowSchema, type RunMeta, type Workflow } from "@flowforge/shared";
 import { handleFailedJob, processRunJob, RetryableRunError, runIdForJob, type ProcessorDeps, type RunJob } from "../src/processor.js";
@@ -184,6 +185,58 @@ describe("processRunJob", () => {
       expect(api.calls(NOTIFY)).toBe(1);
       expect(await deadLetters.get("run-1")).toMatchObject({ reason: "NON_RETRYABLE", attempts: 1 });
       expect(await runs.get("run-1")).toMatchObject({ status: "failed", deadLettered: true, error: { retryable: false } });
+    });
+  });
+
+  describe("nó ai.llm (Fase 5)", () => {
+    const triage: Workflow = WorkflowSchema.parse({
+      id: "triagem",
+      name: "Triagem com IA",
+      version: 1,
+      nodes: [
+        { id: "start", type: "trigger.manual", label: "Início", position: { x: 0, y: 0 }, config: {} },
+        {
+          id: "classificar",
+          type: "ai.llm",
+          label: "Classificar",
+          position: { x: 0, y: 0 },
+          config: { model: "claude-opus-5-5", prompt: "Classifique: {{start.source}}", outputSchema: { type: "object" } },
+        },
+        { id: "resultado", type: "transform.json", label: "Resultado", position: { x: 0, y: 0 }, config: { mapping: { fila: "{{classificar.data.fila}}" } } },
+      ],
+      edges: [
+        { id: "e1", source: "start", target: "classificar" },
+        { id: "e2", source: "classificar", target: "resultado" },
+      ],
+    });
+
+    const setupLlm = async (provider: FakeLlmProvider) => {
+      const ctx = await setup({}, { workflow: triage });
+      const deps: ProcessorDeps = { ...ctx.deps, executors: createDefaultExecutors({ llm: { provider } }) };
+      await ctx.runs.create(newRun({ workflowId: triage.id, workflowVersion: 1 }), triage);
+      return { ...ctx, deps };
+    };
+    const triageJob = (attemptsMade: number) => job(attemptsMade, { runId: "run-1", workflowId: triage.id, triggerId: "start", triggerKind: "manual" });
+
+    it("429 do provedor: retry com backoff e sucesso na tentativa seguinte, com uso de tokens no log", async () => {
+      const provider = new FakeLlmProvider([new LlmError("RATE_LIMITED", "429"), '{"fila":"financeiro"}']);
+      const { runs, deps } = await setupLlm(provider);
+
+      await expect(processRunJob(triageJob(0), deps)).rejects.toBeInstanceOf(RetryableRunError);
+      expect(await runs.get("run-1")).toMatchObject({ status: "retrying", error: { nodeId: "classificar", code: "LLM_ERROR", retryable: true } });
+
+      await expect(processRunJob(triageJob(1), deps)).resolves.toMatchObject({ status: "succeeded", attempt: 2 });
+      const run = await runs.get("run-1");
+      expect(run?.nodes["resultado"]?.output).toEqual({ fila: "financeiro" });
+      expect(run?.nodes["classificar"]?.output).toMatchObject({ provider: "fake", usage: { inputTokens: 10, outputTokens: 5 } });
+      expect(provider.calls.map((call) => call.messages[0]?.content)).toEqual(["Classifique: teste", "Classifique: teste"]);
+    });
+
+    it("sem chave de API: falha definitiva, direto para a DLQ", async () => {
+      const { runs, deps, deadLetters } = await setupLlm(new FakeLlmProvider([new LlmError("NOT_CONFIGURED", "Defina ANTHROPIC_API_KEY")]));
+      await expect(processRunJob(triageJob(0), deps)).rejects.toBeInstanceOf(UnrecoverableError);
+      expect(await deadLetters.get("run-1")).toMatchObject({ reason: "NON_RETRYABLE", error: { message: expect.stringContaining("ANTHROPIC_API_KEY") } });
+      expect(await runs.get("run-1")).toMatchObject({ status: "failed", deadLettered: true });
     });
   });
 

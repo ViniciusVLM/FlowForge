@@ -7,6 +7,7 @@ export default defineConfig({
       // Nos testes consumimos o código-fonte do shared diretamente, sem exigir build prévio.
       "@flowforge/shared": fileURLToPath(new URL("./packages/shared/src/index.ts", import.meta.url)),
       "@flowforge/core": fileURLToPath(new URL("./packages/core/src/index.ts", import.meta.url)),
+      "@flowforge/ai": fileURLToPath(new URL("./packages/ai/src/index.ts", import.meta.url)),
       "@flowforge/queue": fileURLToPath(new URL("./packages/queue/src/index.ts", import.meta.url)),
       "@flowforge/db": fileURLToPath(new URL("./packages/db/src/index.ts", import.meta.url)),
     },

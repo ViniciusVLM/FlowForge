@@ -2,7 +2,7 @@
 
 Engine open-source de orquestração e automação de workflows (estilo n8n + Airflow).
 
-> **Status: Fase 4 — Canvas visual.** IA e observabilidade chegam nas fases seguintes.
+> **Status: Fase 5 — Camada de IA.** Observabilidade e documentação chegam na Fase 6.
 
 ## Estrutura
 
@@ -17,6 +17,7 @@ flowforge/
 ├── packages/
 │   ├── shared/           # Schemas Zod + tipos: Workflow, Node, Edge, Result
 │   ├── core/             # Motor de DAG: validação, ciclos, camadas paralelas, interpolação, runner, replay
+│   ├── ai/               # Provedor Claude (SDK oficial), nó ai.llm e Prompt-to-Workflow
 │   ├── queue/            # Filas BullMQ, Cron, backoff, DLQ e as portas (interfaces) de persistência
 │   └── db/               # PostgreSQL (Drizzle): workflows versionados, execuções, logs por nó, métricas
 ├── docker-compose.yml    # PostgreSQL 17 + Redis 7
@@ -210,6 +211,41 @@ Worker ──eventos de nó + status──▶ Redis Pub/Sub (<prefix>:live) ─�
 - O tempo real é "melhor esforço": se uma mensagem se perde, a execução não é afetada. O navegador reconecta com backoff, reassina os canais e se ressincroniza pelo REST, ficando com o estado mais avançado de cada passo.
 - As mensagens do cliente são validadas com Zod (canal com formato fixo, até 50 canais por conexão, 16 KB por mensagem). Conexões que não respondem ao ping são encerradas.
 
+## Fase 5: camada de IA
+
+```bash
+cp .env.example .env   # e preencha ANTHROPIC_API_KEY
+pnpm build && pnpm api && pnpm worker && pnpm web
+```
+
+Sem `ANTHROPIC_API_KEY`, tudo continua funcionando: a API responde `503 AI_NOT_CONFIGURED` em `/ai/*`, o botão "Gerar com IA" fica desabilitado e o nó `ai.llm` falha com erro explícito (`NOT_CONFIGURED`, sem retry).
+
+**Nó `ai.llm`** (`{ model, prompt, systemPrompt?, maxTokens?, outputSchema? }`)
+- `prompt` e `systemPrompt` aceitam `{{id_do_no.campo}}`; objetos viram JSON.
+- Saída: `{ text, data?, model, provider, stopReason, usage }`. Com `outputSchema` (JSON Schema), a API usa saída estruturada e o JSON chega em `data`, pronto para condições e transformações (`{{classificar.data.urgente}} == true`).
+- Falhas transitórias do provedor (429, sobrecarga, 5xx, rede, timeout) são `retryable` e usam o retry com backoff e a DLQ da Fase 2. Chave inválida, recusa do modelo, resposta truncada e JSON inválido são definitivas.
+- `temperature` continua aceita no schema por compatibilidade, mas não é enviada: a API atual da Claude removeu os parâmetros de amostragem. A saída do nó traz um aviso em `warnings`.
+
+**Prompt-to-Workflow** (`POST /ai/workflows/generate { prompt, model? }`)
+- O modelo recebe o catálogo de nós e as regras do grafo e devolve o JSON. A resposta passa pelas mesmas barreiras de um workflow enviado à API: schema Zod do `@flowforge/shared` e `validateWorkflow` do core (ciclos, handles da condição, referências a ancestrais, nós soltos).
+- Se algo falhar, os problemas exatos (com códigos e caminhos) voltam ao modelo para correção, até 3 tentativas. Depois disso a API responde `422 GENERATION_FAILED` com o histórico.
+- O resultado não é salvo: o editor abre o rascunho no canvas, já organizado em colunas, para revisão. Se o id já existir, ganha sufixo (`_2`, `_3`…).
+- `GET /ai/status` diz se a IA está ativa e qual modelo usa.
+
+**Provedor** (`@flowforge/ai`)
+- `LlmProvider` é uma porta definida no core; o motor não depende de SDK nenhum.
+- `ClaudeLlmProvider` usa o SDK oficial `@anthropic-ai/sdk` com `claude-opus-5-5` por padrão, saída estruturada para `outputSchema` e fallback no servidor quando o modelo recusa por política (`server-side-fallback`, desligável com `refusalFallback: false`). Erros do SDK viram `LlmError` com código estável.
+- `FakeLlmProvider` roteiriza respostas para testes e demonstrações offline. Nenhum teste chama a API de verdade.
+
+| Variável | Padrão | Uso |
+| --- | --- | --- |
+| `ANTHROPIC_API_KEY` | (vazia) | Chave da API da Claude. Sem ela, a IA fica desligada. |
+| `LLM_PROVIDER` | `anthropic` | `none` desliga a IA explicitamente. |
+| `LLM_MODEL` | `claude-opus-5-5` | Modelo do Prompt-to-Workflow. O nó `ai.llm` usa o modelo da própria configuração. |
+| `LLM_EFFORT` | (do modelo) | `low`, `medium`, `high`, `xhigh` ou `max`. |
+| `LLM_MAX_TOKENS` | `4096` | `maxTokens` do nó `ai.llm` quando ele não define um. |
+| `LLM_TIMEOUT_MS` | `600000` | Timeout por chamada ao modelo. |
+
 ## `@flowforge/shared`
 
 - `WorkflowSchema` — `{ id, name, version, description?, nodes[], edges[] }`.
@@ -243,7 +279,7 @@ plan.value.layers; // [["start"], ["a", "b"], ["merge"]] — cada camada roda em
 | `interpolate` / `extractReferences` | Resolve `{{nodeId.caminho}}`; template único preserva o tipo. |
 | `executeWorkflow` | Runner: agenda cada nó assim que suas dependências terminam (ramos independentes em paralelo), pula ramos inativos de IF/ELSE, emite eventos por nó e aplica fail-fast. Com `checkpoint`, retoma uma execução sem reexecutar os nós já concluídos. |
 | `evaluateCondition` | Avaliador seguro (sem `eval`) de `==`, `!=`, `>`, `>=`, `<`, `<=`, `&&`, `\|\|`, `!` e parênteses, com tipagem estrita. |
-| `createDefaultExecutors` | Executores nativos: gatilhos, `action.http` (`fetch` injetável, erros com `retryable`), `logic.condition`, `transform.json`, `utility.wait`. `ai.llm` chega na Fase 5. |
+| `createDefaultExecutors` | Executores nativos: gatilhos, `action.http` (`fetch` injetável, erros com `retryable`), `logic.condition`, `transform.json`, `utility.wait` e, com um provedor de LLM, `ai.llm`. |
 
 ### Códigos de erro (`ValidationIssue`)
 
