@@ -7,6 +7,7 @@ import {
   type RunEvent,
   type RunResult,
 } from "@flowforge/core";
+import type { AttemptOutcome, RunMetrics } from "@flowforge/observability";
 import { checkpointOf, type DeadLetterQueue, type RunStore, type WorkflowStore } from "@flowforge/queue";
 import {
   RunJobDataSchema,
@@ -28,6 +29,7 @@ export interface RunJob {
 }
 
 export interface Logger {
+  debug(obj: object, msg?: string): void;
   info(obj: object, msg?: string): void;
   warn(obj: object, msg?: string): void;
   error(obj: object, msg?: string): void;
@@ -42,6 +44,7 @@ export interface ProcessorDeps {
   readonly maxNodeConcurrency?: number;
   readonly now?: () => Date;
   readonly logger?: Logger;
+  readonly metrics?: RunMetrics;
   /** Repassa eventos do runner (base para os WebSockets do canvas na Fase 4). */
   readonly onEvent?: (runId: string, event: RunEvent, workflowId: string) => void;
 }
@@ -66,7 +69,7 @@ export class RetryableRunError extends Error {
   }
 }
 
-const silentLogger: Logger = { info: () => {}, warn: () => {}, error: () => {} };
+const silentLogger: Logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
 
 /** Jobs do agendador não carregam `runId`: deriva um id estável do id do job (o mesmo em todas as tentativas). */
 export const runIdForJob = (data: RunJobData, jobId: string | undefined): string => {
@@ -91,6 +94,20 @@ const errorMessage = (error: unknown): string => (error instanceof Error ? error
  * - **Idempotência:** um job entregue de novo para uma execução já concluída não reexecuta nada.
  */
 export const processRunJob = async (job: RunJob, deps: ProcessorDeps, signal?: AbortSignal): Promise<RunOutcome> => {
+  const startedAt = performance.now();
+  const report = (outcome: AttemptOutcome): void => deps.metrics?.attemptFinished(outcome, performance.now() - startedAt);
+  try {
+    const outcome = await runAttempt(job, deps, signal);
+    report("succeeded");
+    return outcome;
+  } catch (error) {
+    if (error instanceof UnrecoverableError) report("dead_lettered");
+    else report(error instanceof RetryableRunError && job.attemptsMade + 1 < (job.opts.attempts ?? 1) ? "retrying" : "error");
+    throw error;
+  }
+};
+
+const runAttempt = async (job: RunJob, deps: ProcessorDeps, signal?: AbortSignal): Promise<RunOutcome> => {
   const now = deps.now ?? (() => new Date());
   const logger = deps.logger ?? silentLogger;
   const attempt = job.attemptsMade + 1;
@@ -109,11 +126,21 @@ export const processRunJob = async (job: RunJob, deps: ProcessorDeps, signal?: A
       attempts: attempt,
       failedAt: now().toISOString(),
     });
+    deps.metrics?.deadLettered("INVALID_JOB");
+    logger.error({ jobId: job.id, runId, reason: "INVALID_JOB" }, "job inválido enviado para a DLQ");
     throw new UnrecoverableError(`Job ${job.id ?? "?"} com dados inválidos`);
   }
   const data = parsed.data;
   const runId = runIdForJob(data, job.id);
-  const log = { runId, workflowId: data.workflowId, attempt, maxAttempts };
+  /** Contexto de toda linha de log desta tentativa; `requestId` liga à requisição HTTP de origem. */
+  const log = {
+    ...(data.requestId === undefined ? {} : { requestId: data.requestId }),
+    jobId: job.id,
+    runId,
+    workflowId: data.workflowId,
+    attempt,
+    maxAttempts,
+  };
 
   const deadLetter = async (reason: DeadLetterReason, error: RunError, meta?: RunMeta): Promise<never> => {
     await deps.deadLetters.add({
@@ -129,6 +156,8 @@ export const processRunJob = async (job: RunJob, deps: ProcessorDeps, signal?: A
     if (meta) {
       await deps.runs.updateMeta(runId, { status: "failed", error, deadLettered: true, finishedAt: now().toISOString() });
     }
+    deps.metrics?.deadLettered(reason);
+    deps.metrics?.runFinished("failed", data.triggerKind);
     logger.error({ ...log, reason, error }, "execução enviada para a DLQ");
     throw new UnrecoverableError(`[${reason}] ${error.message}`);
   };
@@ -188,6 +217,7 @@ export const processRunJob = async (job: RunJob, deps: ProcessorDeps, signal?: A
     startedAt: record.startedAt ?? startedAt,
     finishedAt: undefined,
   });
+  if (record.startedAt === undefined) deps.metrics?.queueWait(Date.parse(startedAt) - Date.parse(record.createdAt));
   const resetStates: Record<string, NodeState> = {};
   for (const nodeId of plan.value.order) if (!Object.hasOwn(checkpoint, nodeId)) resetStates[nodeId] = { status: "pending" };
   await deps.runs.putNodes(runId, resetStates);
@@ -206,6 +236,11 @@ export const processRunJob = async (job: RunJob, deps: ProcessorDeps, signal?: A
   const finish = (nodeId: string, at: number, durationMs: number, result: { output?: unknown; error?: NodeState["error"] }): void => {
     const begin = started.get(nodeId);
     const status = result.error === undefined ? "succeeded" : "failed";
+    const nodeType = plan.value.graph.nodes.get(nodeId)?.type ?? "desconhecido";
+    deps.metrics?.nodeFinished(nodeType, status, durationMs);
+    // Entradas e saídas ficam no banco (GET /runs/:id/executions), nunca no log.
+    if (result.error === undefined) logger.debug({ ...log, nodeId, nodeType, durationMs }, "nó concluído");
+    else logger.warn({ ...log, nodeId, nodeType, durationMs, error: result.error }, "nó falhou");
     const state: NodeState = {
       status,
       attempt,
@@ -291,6 +326,7 @@ export const processRunJob = async (job: RunJob, deps: ProcessorDeps, signal?: A
 
   if (result.status === "succeeded") {
     await deps.runs.updateMeta(runId, { status: "succeeded", error: undefined, finishedAt: now().toISOString() });
+    deps.metrics?.runFinished("succeeded", data.triggerKind);
     logger.info({ ...log, durationMs: result.durationMs }, "execução concluída");
     return { runId, status: "succeeded", attempt, durationMs: result.durationMs };
   }
@@ -324,7 +360,7 @@ export const processRunJob = async (job: RunJob, deps: ProcessorDeps, signal?: A
  * além do limite, Redis caiu durante a gravação…): na falha DEFINITIVA do job,
  * garante a entrada na DLQ e o status `failed`. Idempotente.
  */
-export const handleFailedJob = async (job: RunJob, error: Error, deps: Pick<ProcessorDeps, "runs" | "deadLetters" | "now" | "logger">): Promise<void> => {
+export const handleFailedJob = async (job: RunJob, error: Error, deps: Pick<ProcessorDeps, "runs" | "deadLetters" | "now" | "logger" | "metrics">): Promise<void> => {
   const now = deps.now ?? (() => new Date());
   const maxAttempts = Math.max(1, job.opts.attempts ?? 1);
   const final = error instanceof UnrecoverableError || error.name === "UnrecoverableError" || job.attemptsMade >= maxAttempts;
@@ -351,5 +387,11 @@ export const handleFailedJob = async (job: RunJob, error: Error, deps: Pick<Proc
   if (record) {
     await deps.runs.updateMeta(runId, { status: "failed", error: runError, deadLettered: true, finishedAt: now().toISOString() });
   }
-  deps.logger?.error({ runId, error: runError }, "falha de infraestrutura: execução enviada para a DLQ");
+  deps.metrics?.deadLettered("WORKER_ERROR");
+  deps.metrics?.runFinished("failed", parsed.data.triggerKind);
+  const { requestId, workflowId } = parsed.data;
+  deps.logger?.error(
+    { ...(requestId === undefined ? {} : { requestId }), jobId: job.id, runId, workflowId, error: runError },
+    "falha de infraestrutura: execução enviada para a DLQ",
+  );
 };

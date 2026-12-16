@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { createAiRuntime, loadAiConfig } from "@flowforge/ai";
 import { createDatabase, PgRunStore, PgWorkflowStore, runMigrations } from "@flowforge/db";
+import { createApiMetrics, instrumentLlm, loggerOptions, redisCheck } from "@flowforge/observability";
 import {
   BullCronScheduler,
   BullDeadLetterQueue,
@@ -9,6 +10,7 @@ import {
   createRedisConnection,
   createRunsQueue,
   loadConfig,
+  readQueueCounts,
   RedisRunEventBus,
   withLiveUpdates,
 } from "@flowforge/queue";
@@ -28,6 +30,11 @@ const deadLetterQueue = createDeadLetterQueue(redis, prefix);
 
 const events = new RedisRunEventBus({ publisher: redis, subscriber, prefix });
 
+const metrics = createApiMetrics({
+  queueCounts: () => readQueueCounts(runsQueue, deadLetterQueue),
+  onCollectError: (error) => app.log.warn({ err: error }, "não foi possível ler o tamanho das filas"),
+});
+
 const app = buildApp({
   workflows: new PgWorkflowStore(database.db),
   runs: withLiveUpdates(new PgRunStore(database.db), events),
@@ -36,15 +43,10 @@ const app = buildApp({
   deadLetters: new BullDeadLetterQueue(deadLetterQueue),
   scheduler: new BullCronScheduler(runsQueue, policy),
   maxAttempts: config.RUN_MAX_ATTEMPTS,
-  healthCheck: async () => {
-    const [redisOk, dbOk] = await Promise.all([
-      redis.ping().then((reply) => reply === "PONG"),
-      database.pool.query("select 1").then(() => true),
-    ]);
-    return redisOk && dbOk;
-  },
-  logger: { level: config.LOG_LEVEL, name: "flowforge-api" },
-  ai: { provider: ai.provider, configured: ai.configured, model: ai.config.LLM_MODEL },
+  healthChecks: { redis: redisCheck(redis), postgres: () => database.pool.query("select 1") },
+  metrics,
+  logger: loggerOptions({ service: "flowforge-api", level: config.LOG_LEVEL }),
+  ai: { provider: instrumentLlm(ai.provider, metrics), configured: ai.configured, model: ai.config.LLM_MODEL },
 });
 
 let closing = false;

@@ -11,6 +11,7 @@ import {
   type RunStore,
   type WorkflowStore,
 } from "@flowforge/queue";
+import type { RunMetrics } from "@flowforge/observability";
 import type { RunJobData } from "@flowforge/shared";
 import type { ExecutorRegistry, RunEvent } from "@flowforge/core";
 import { handleFailedJob, processRunJob, type Logger, type ProcessorDeps, type RunOutcome } from "./processor.js";
@@ -26,6 +27,7 @@ export interface FlowForgeWorkerOptions {
   readonly runs: RunStore;
   readonly workflows: WorkflowStore;
   readonly logger: Logger;
+  readonly metrics?: RunMetrics;
   readonly executors?: ExecutorRegistry;
   readonly maxNodeConcurrency?: number;
   readonly onEvent?: (runId: string, event: RunEvent, workflowId: string) => void;
@@ -62,6 +64,7 @@ export const createFlowForgeWorker = (options: FlowForgeWorkerOptions): FlowForg
     workflows: options.workflows,
     deadLetters: new BullDeadLetterQueue(deadLetterQueue),
     logger,
+    ...(options.metrics === undefined ? {} : { metrics: options.metrics }),
     ...(options.executors === undefined ? {} : { executors: options.executors }),
     ...(options.maxNodeConcurrency === undefined ? {} : { maxNodeConcurrency: options.maxNodeConcurrency }),
     ...(onEvent === undefined ? {} : { onEvent }),

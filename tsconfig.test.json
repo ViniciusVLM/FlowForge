@@ -15,6 +15,9 @@
       "@flowforge/ai": [
         "./packages/ai/src/index.ts"
       ],
+      "@flowforge/observability": [
+        "./packages/observability/src/index.ts"
+      ],
       "@flowforge/queue": [
         "./packages/queue/src/index.ts"
       ],

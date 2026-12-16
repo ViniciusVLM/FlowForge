@@ -16,11 +16,11 @@
   "dependencies": {
     "@flowforge/ai": "workspace:*",
     "@flowforge/core": "workspace:*",
+    "@flowforge/observability": "workspace:*",
     "@flowforge/queue": "workspace:*",
     "@flowforge/shared": "workspace:*",
     "bullmq": "^6.7.13",
     "ioredis": "^6.1.1",
-    "pino": "^10.4.0",
     "zod": "^4.6.7",
     "@flowforge/db": "workspace:*"
   }

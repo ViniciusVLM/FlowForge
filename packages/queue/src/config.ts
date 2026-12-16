@@ -15,6 +15,9 @@ export const RuntimeConfigSchema = z.object({
   API_HOST: z.string().min(1).default("127.0.0.1"),
   API_PORT: intFromEnv(3000, 1, 65_535),
   WORKER_CONCURRENCY: intFromEnv(5, 1, 1000),
+  /** Servidor de health checks e métricas do worker. Se a porta estiver ocupada, usa a próxima livre. */
+  WORKER_HTTP_HOST: z.string().min(1).default("127.0.0.1"),
+  WORKER_HTTP_PORT: intFromEnv(9464, 1, 65_535),
   /** Tentativas por execução (1 = sem retry). */
   RUN_MAX_ATTEMPTS: intFromEnv(5, 1, 50),
   RUN_BACKOFF_BASE_MS: intFromEnv(1000, 1, 3_600_000),

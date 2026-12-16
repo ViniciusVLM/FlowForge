@@ -85,6 +85,14 @@ describe.skipIf(!available)("PostgreSQL (integração)", () => {
     it("gravações simultâneas não geram versões repetidas", async () => {
       const saves = await Promise.all(Array.from({ length: 5 }, () => workflows.save(wf("concurrent", [n("t", "trigger.manual", {})]))));
       expect(saves.map((w) => w.version).sort()).toEqual([1, 2, 3, 4, 5]);
+
+      // Primeira gravação disputada, várias vezes: a corrida só aparece quando o workflow ainda não existe.
+      for (let round = 0; round < 20; round += 1) {
+        const first = await Promise.all(
+          Array.from({ length: 5 }, () => workflows.save(wf(`first_${round}`, [n("h", "trigger.webhook", { path: `/first/${round}` })]))),
+        );
+        expect(first.map((w) => w.version).sort()).toEqual([1, 2, 3, 4, 5]);
+      }
     });
   });
 

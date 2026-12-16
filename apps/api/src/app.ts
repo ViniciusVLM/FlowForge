@@ -1,7 +1,14 @@
 import { randomUUID } from "node:crypto";
-import Fastify, { type FastifyInstance, type FastifyServerOptions } from "fastify";
+import Fastify, { LogController, type FastifyInstance, type FastifyRequest, type FastifyServerOptions } from "fastify";
 import { generateWorkflow } from "@flowforge/ai";
 import { LlmError, planReplay, validateWorkflow, type LlmErrorCode, type LlmProvider } from "@flowforge/core";
+import {
+  checkHealth,
+  REQUEST_ID_HEADER,
+  resolveRequestId,
+  type ApiMetrics,
+  type HealthChecks,
+} from "@flowforge/observability";
 import {
   normalizeWebhookPath,
   validateCronTriggers,
@@ -39,8 +46,10 @@ export interface ApiDeps {
   readonly maxAttempts: number;
   readonly now?: () => Date;
   readonly newRunId?: () => string;
-  /** Verificação de dependências para `/health` (ex.: PING no Redis). */
-  readonly healthCheck?: () => Promise<boolean>;
+  /** Dependências verificadas em `/health/ready` (ex.: PING no Redis). */
+  readonly healthChecks?: HealthChecks;
+  /** Sem métricas, `/metrics` não existe. */
+  readonly metrics?: ApiMetrics;
   readonly logger?: FastifyServerOptions["logger"];
   /** Tempo real (WebSocket em `/ws`). Sem barramento, o endpoint existe mas não transmite eventos. */
   readonly events?: RunEventBus;
@@ -108,6 +117,9 @@ const LimitQuerySchema = z.object({
 /** Cabeçalhos que não devem vazar para o payload (e daí para logs e saídas de nós). */
 const SENSITIVE_HEADERS = new Set(["authorization", "cookie", "proxy-authorization", "x-api-key"]);
 
+/** Sondas e coletas periódicas: só poluiriam os logs e diluiriam a latência das rotas de verdade. */
+const isProbe = (route: string | undefined): boolean => route === "/metrics" || route === "/health" || route?.startsWith("/health/") === true;
+
 const triggerKindOf = (node: WorkflowNode): TriggerKind => {
   switch (node.type) {
     case "trigger.webhook":
@@ -145,7 +157,27 @@ const parseBody = <T>(schema: z.ZodType<T>, value: unknown): T => {
 export const buildApp = (deps: ApiDeps): FastifyInstance => {
   const now = deps.now ?? (() => new Date());
   const newRunId = deps.newRunId ?? randomUUID;
-  const app = Fastify({ logger: deps.logger ?? false, bodyLimit: 1024 * 1024 });
+  const { metrics } = deps;
+  const app = Fastify({
+    logger: deps.logger ?? false,
+    bodyLimit: 1024 * 1024,
+    logController: new LogController({
+      requestIdLogLabel: "requestId",
+      disableRequestLogging: (request) => isProbe(request.routeOptions.url),
+    }),
+    genReqId: (request) => resolveRequestId(request.headers[REQUEST_ID_HEADER]),
+  });
+
+  app.addHook("onRequest", async (request, reply) => {
+    reply.header(REQUEST_ID_HEADER, request.id);
+  });
+  if (metrics !== undefined) {
+    app.addHook("onResponse", async (request, reply) => {
+      const route = request.is404 ? undefined : request.routeOptions.url;
+      if (isProbe(route)) return;
+      metrics.httpRequest({ method: request.method, route, statusCode: reply.statusCode, durationMs: reply.elapsedTime });
+    });
+  }
 
   // Webhooks aceitam qualquer content-type (texto puro, XML, form…): o corpo chega como string.
   app.addContentTypeParser("*", { parseAs: "string" }, (_request, body, done) => done(null, body));
@@ -238,6 +270,8 @@ export const buildApp = (deps: ApiDeps): FastifyInstance => {
   };
 
   interface StartRunOptions {
+    /** Requisição de origem: o id vai no job para correlacionar os logs do worker. */
+    readonly request: FastifyRequest;
     /** Replay: execução de origem, nó de partida e nós reaproveitados (já concluídos). */
     readonly replay?: { readonly of: string; readonly fromNodeId: string; readonly nodes: Readonly<Record<string, NodeState>> };
   }
@@ -248,7 +282,7 @@ export const buildApp = (deps: ApiDeps): FastifyInstance => {
     triggerId: string,
     triggerKind: TriggerKind,
     payload: unknown,
-    options: StartRunOptions = {},
+    options: StartRunOptions,
   ): Promise<RunMeta> => {
     const createdAt = now().toISOString();
     const meta: RunMeta = {
@@ -269,7 +303,7 @@ export const buildApp = (deps: ApiDeps): FastifyInstance => {
     await deps.runs.create(meta, workflow);
     if (options.replay !== undefined) await deps.runs.putNodes(meta.id, options.replay.nodes);
     try {
-      await deps.queue.enqueue({ runId: meta.id, workflowId: workflow.id, triggerId, triggerKind });
+      await deps.queue.enqueue({ runId: meta.id, workflowId: workflow.id, triggerId, triggerKind, requestId: options.request.id });
     } catch (error) {
       await deps.runs.updateMeta(meta.id, {
         status: "failed",
@@ -278,6 +312,8 @@ export const buildApp = (deps: ApiDeps): FastifyInstance => {
       });
       throw new ApiError(503, "QUEUE_UNAVAILABLE", "Fila de execuções indisponível; tente novamente", { runId: meta.id });
     }
+    metrics?.runEnqueued(triggerKind);
+    options.request.log.info({ runId: meta.id, workflowId: workflow.id, triggerKind }, "execução enfileirada");
     return meta;
   };
 
@@ -287,10 +323,29 @@ export const buildApp = (deps: ApiDeps): FastifyInstance => {
   // Rotas
   // -------------------------------------------------------------------------
 
-  app.get("/health", async (_request, reply) => {
-    const healthy = deps.healthCheck ? await deps.healthCheck().catch(() => false) : true;
-    return reply.status(healthy ? 200 : 503).send({ status: healthy ? "ok" : "degraded" });
+  const readiness = (request: FastifyRequest) =>
+    checkHealth(deps.healthChecks ?? {}, {
+      onError: (check, error) => request.log.warn({ check, err: error }, "dependência indisponível"),
+    });
+
+  /** O processo responde. Não olha dependências: reiniciar a API não conserta um banco fora do ar. */
+  app.get("/health/live", async () => ({ status: "ok" }));
+
+  /** Pronta para receber tráfego, com o detalhe de cada dependência. */
+  app.get("/health/ready", async (request, reply) => {
+    const report = await readiness(request);
+    return reply.status(report.status === "ok" ? 200 : 503).send(report);
   });
+
+  /** Forma resumida de `/health/ready`, mantida por compatibilidade. */
+  app.get("/health", async (request, reply) => {
+    const { status } = await readiness(request);
+    return reply.status(status === "ok" ? 200 : 503).send({ status });
+  });
+
+  if (metrics !== undefined) {
+    app.get("/metrics", async (_request, reply) => reply.type(metrics.registry.contentType).send(await metrics.registry.metrics()));
+  }
 
   app.post("/workflows", async (request, reply) => {
     const { body } = await saveWorkflow(request.body, "create");
@@ -372,7 +427,7 @@ export const buildApp = (deps: ApiDeps): FastifyInstance => {
       }
     }
 
-    const meta = await startRun(workflow, trigger.id, triggerKindOf(trigger), body.payload);
+    const meta = await startRun(workflow, trigger.id, triggerKindOf(trigger), body.payload, { request });
     return reply.status(202).send(accepted(meta));
   });
 
@@ -426,6 +481,7 @@ export const buildApp = (deps: ApiDeps): FastifyInstance => {
       reusedNodes[nodeId] = { ...state, status: "succeeded", restored: true };
     }
     const meta = await startRun(target, source.triggerId, source.triggerKind, source.payload, {
+      request,
       replay: { of: source.id, fromNodeId: body.fromNodeId, nodes: reusedNodes },
     });
     return reply.status(202).send({
@@ -446,7 +502,7 @@ export const buildApp = (deps: ApiDeps): FastifyInstance => {
 
     const headers = Object.fromEntries(Object.entries(request.headers).filter(([name]) => !SENSITIVE_HEADERS.has(name.toLowerCase())));
     const payload = { body: request.body ?? null, query: request.query ?? {}, headers };
-    const meta = await startRun(workflow, route.triggerId, "webhook", payload);
+    const meta = await startRun(workflow, route.triggerId, "webhook", payload, { request });
     return reply.status(202).send(accepted(meta));
   });
 
@@ -527,11 +583,13 @@ export const buildApp = (deps: ApiDeps): FastifyInstance => {
 
     await deps.runs.updateMeta(runId, { status: "queued", deadLettered: false, error: undefined, attempts: 0, finishedAt: undefined });
     try {
-      await deps.queue.enqueue({ runId, workflowId: run.workflowId, triggerId: run.triggerId, triggerKind: run.triggerKind });
+      await deps.queue.enqueue({ runId, workflowId: run.workflowId, triggerId: run.triggerId, triggerKind: run.triggerKind, requestId: request.id });
     } catch (error) {
       await deps.runs.updateMeta(runId, { status: "failed", deadLettered: true, error: run.error, attempts: run.attempts });
       throw new ApiError(503, "QUEUE_UNAVAILABLE", `Fila de execuções indisponível: ${error instanceof Error ? error.message : String(error)}`);
     }
+    metrics?.runEnqueued(run.triggerKind);
+    request.log.info({ runId, workflowId: run.workflowId }, "execução da DLQ reenfileirada");
     await deps.deadLetters.remove(runId);
     return reply.status(202).send(accepted({ ...run, status: "queued" }));
   });

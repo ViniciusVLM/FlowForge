@@ -49,6 +49,18 @@ export const createRunsQueue = (connection: Redis, prefix: string): Queue<RunJob
 export const createDeadLetterQueue = (connection: Redis, prefix: string): Queue<DeadLetterEntry> =>
   new Queue<DeadLetterEntry>(QUEUE_NAMES.deadLetter, { connection, prefix });
 
+/** Jobs por estado em cada fila, para o `/metrics` da API. */
+export const readQueueCounts = async (
+  runs: Queue<RunJobData>,
+  deadLetter: Queue<DeadLetterEntry>,
+): Promise<Record<string, Record<string, number>>> => {
+  const [runCounts, deadLetterCounts] = await Promise.all([
+    runs.getJobCounts("waiting", "active", "delayed", "failed"),
+    deadLetter.getJobCounts("waiting"),
+  ]);
+  return { [QUEUE_NAMES.runs]: runCounts, [QUEUE_NAMES.deadLetter]: deadLetterCounts };
+};
+
 export class BullRunQueue implements RunQueue {
   constructor(
     private readonly queue: Queue<RunJobData>,

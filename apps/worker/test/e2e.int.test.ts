@@ -10,6 +10,7 @@ import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Redis } from "ioredis";
 import { PgRunStore, PgWorkflowStore } from "@flowforge/db";
+import { createApiMetrics, createWorkerMetrics } from "@flowforge/observability";
 import {
   BullCronScheduler,
   BullDeadLetterQueue,
@@ -17,6 +18,7 @@ import {
   createDeadLetterQueue,
   createRedisConnection,
   createRunsQueue,
+  readQueueCounts,
   RedisRunEventBus,
   withLiveUpdates,
 } from "@flowforge/queue";
@@ -68,6 +70,8 @@ describe.skipIf(!available)("Fases 2 e 3 ponta a ponta (Redis + PostgreSQL reais
   let workers: FlowForgeWorker[] = [];
   const processedBy = new Map<string, number>();
   let closeQueues: () => Promise<void>;
+  const workerMetrics = createWorkerMetrics({ processMetrics: false });
+  const workerLogs: Record<string, unknown>[] = [];
   let database: TestDatabase;
   let subscriberRedis: Redis;
   let liveBus: RedisRunEventBus;
@@ -99,6 +103,7 @@ describe.skipIf(!available)("Fases 2 e 3 ponta a ponta (Redis + PostgreSQL reais
       scheduler: new BullCronScheduler(runsQueue, policy),
       maxAttempts: policy.maxAttempts,
       events: liveBus,
+      metrics: createApiMetrics({ processMetrics: false, queueCounts: () => readQueueCounts(runsQueue, dlqQueue) }),
     });
 
     // Dois workers independentes consumindo a mesma fila (como dois processos/containers).
@@ -111,7 +116,13 @@ describe.skipIf(!available)("Fases 2 e 3 ponta a ponta (Redis + PostgreSQL reais
         workflows,
         events: new RedisRunEventBus({ publisher: workerRedis, prefix }),
         backoff: { baseDelayMs: 40, maxDelayMs: 400, jitter: 0.2 },
-        logger: { info: () => {}, warn: () => {}, error: () => {} },
+        logger: {
+          debug: () => {},
+          info: (fields) => void workerLogs.push(fields as Record<string, unknown>),
+          warn: () => {},
+          error: () => {},
+        },
+        metrics: workerMetrics,
         onEvent: (_runId, event) => {
           if (event.type === "run.started") processedBy.set(name, (processedBy.get(name) ?? 0) + 1);
         },
@@ -240,6 +251,19 @@ describe.skipIf(!available)("Fases 2 e 3 ponta a ponta (Redis + PostgreSQL reais
 
     expect(run).toMatchObject({ status: "failed", deadLettered: true, attempts: 1, error: { retryable: false } });
     expect(external.calls("/notfound/notify")).toBe(1);
+  });
+
+  it("observabilidade: o id da requisição chega ao worker pela fila e as métricas refletem o Redis real", async () => {
+    await register(pipeline("observed", "/observed"));
+    external.set("/observed/notify", [404]);
+    const res = await app.inject({ method: "POST", url: "/webhooks/observed", headers: { "x-request-id": "e2e-req-1" } });
+    const run = await waitForRun(res.json().runId, settled);
+
+    expect(workerLogs.find((line) => line["requestId"] === "e2e-req-1")).toMatchObject({ runId: run.id, workflowId: "observed" });
+    expect(await workerMetrics.registry.metrics()).toMatch(/flowforge_dead_letters_total\{reason="NON_RETRYABLE"\} [1-9]/);
+    const api = (await app.inject("/metrics")).body;
+    expect(api).toMatch(/flowforge_queue_jobs\{queue="dead-letter",state="waiting"\} [1-9]/);
+    expect(api).toMatch(/flowforge_queue_jobs\{queue="runs",state="waiting"\} \d+/);
   });
 
   it("carga: 40 webhooks simultâneos distribuídos entre dois workers, nenhum perdido", async () => {

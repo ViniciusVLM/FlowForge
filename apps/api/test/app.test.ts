@@ -57,7 +57,11 @@ describe("API", () => {
       maxAttempts: 4,
       now: () => T0,
       newRunId: () => `run-${++ids}`,
-      healthCheck: async () => healthy,
+      healthChecks: {
+        redis: async () => {
+          if (!healthy) throw new Error("connect ECONNREFUSED 10.0.0.5:6379");
+        },
+      },
     });
   });
 
@@ -188,7 +192,7 @@ describe("API", () => {
       const res = await app.inject({ method: "POST", url: "/workflows/orders/runs", payload: { payload: { pedido: 42 } } });
       expect(res.statusCode).toBe(202);
       expect(res.json()).toEqual({ runId: "run-1", status: "queued", links: { run: "/runs/run-1" } });
-      expect(queue.jobs).toEqual([{ id: "1", data: { runId: "run-1", workflowId: "orders", triggerId: "start", triggerKind: "manual" } }]);
+      expect(queue.jobs).toEqual([{ id: "1", data: { runId: "run-1", workflowId: "orders", triggerId: "start", triggerKind: "manual", requestId: expect.any(String) } }]);
 
       const run = (await app.inject("/runs/run-1")).json().run;
       expect(run).toMatchObject({ status: "queued", payload: { pedido: 42 }, maxAttempts: 4, workflowVersion: 1, nodes: {} });
@@ -298,7 +302,7 @@ describe("API", () => {
       const res = await app.inject({ method: "POST", url: "/dlq/run-1/retry" });
       expect(res.statusCode).toBe(202);
       expect(queue.jobs).toHaveLength(2);
-      expect(queue.jobs[1]?.data).toEqual({ runId: "run-1", workflowId: "orders", triggerId: "start", triggerKind: "manual" });
+      expect(queue.jobs[1]?.data).toEqual({ runId: "run-1", workflowId: "orders", triggerId: "start", triggerKind: "manual", requestId: expect.any(String) });
       const run = await runs.get("run-1");
       expect(run).toMatchObject({ status: "queued", deadLettered: false, attempts: 0 });
       expect(run?.error).toBeUndefined();
@@ -438,7 +442,7 @@ describe("API", () => {
       expect(replay).toMatchObject({ status: "queued", replayOf: "run-1", replayFromNodeId: "send", workflowVersion: 2, payload: { p: 1 } });
       expect(replay.nodes.fetch).toMatchObject({ status: "succeeded", restored: true, output: { data: { v: 9 } } });
       expect(replay.nodes.send).toBeUndefined();
-      expect(queue.jobs.at(-1)?.data).toEqual({ runId: "run-2", workflowId: "pipe", triggerId: "start", triggerKind: "manual" });
+      expect(queue.jobs.at(-1)?.data).toEqual({ runId: "run-2", workflowId: "pipe", triggerId: "start", triggerKind: "manual", requestId: expect.any(String) });
       expect((await runs.getWorkflow("run-2"))?.nodes.find((node) => node.id === "send")?.config).toMatchObject({ url: "http://api.test/certo" });
     });
 

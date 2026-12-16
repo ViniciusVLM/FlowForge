@@ -1,0 +1,28 @@
+{
+  "name": "@flowforge/observability",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Observabilidade do FlowForge: logs estruturados sem segredos, health checks e métricas Prometheus",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "tsc -b --clean"
+  },
+  "dependencies": {
+    "@flowforge/core": "workspace:*",
+    "@flowforge/shared": "workspace:*",
+    "pino": "^10.4.0",
+    "prom-client": "^15.1.3"
+  }
+}

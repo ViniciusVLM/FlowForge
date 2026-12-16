@@ -35,6 +35,41 @@ services:
       timeout: 3s
       retries: 10
 
+  # Observabilidade (opcional): pnpm infra:obs. Portas só na máquina local.
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    container_name: flowforge-prometheus
+    profiles: ["observability"]
+    restart: unless-stopped
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+
+  grafana:
+    image: grafana/grafana:13.4.0
+    container_name: flowforge-grafana
+    profiles: ["observability"]
+    restart: unless-stopped
+    depends_on: [prometheus]
+    environment:
+      # Painel aberto em modo leitura, sem login; para editar, entre como admin.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-flowforge}
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/flowforge.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3001}:3000"
+    volumes:
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+
 volumes:
+  prometheus-data:
+  grafana-data:
   postgres-data:
   redis-data:

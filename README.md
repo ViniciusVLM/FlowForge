@@ -2,7 +2,7 @@
 
 Engine open-source de orquestração e automação de workflows (estilo n8n + Airflow).
 
-> **Status: Fase 5 — Camada de IA.** Observabilidade e documentação chegam na Fase 6.
+> **Status: Fase 6 (parte 1) — Observabilidade.** Logs, health checks e métricas prontos; tracing e documentação completa vêm na parte 2.
 
 ## Estrutura
 
@@ -18,9 +18,11 @@ flowforge/
 │   ├── shared/           # Schemas Zod + tipos: Workflow, Node, Edge, Result
 │   ├── core/             # Motor de DAG: validação, ciclos, camadas paralelas, interpolação, runner, replay
 │   ├── ai/               # Provedor Claude (SDK oficial), nó ai.llm e Prompt-to-Workflow
+│   ├── observability/    # Logs sem segredos, health checks e métricas Prometheus
 │   ├── queue/            # Filas BullMQ, Cron, backoff, DLQ e as portas (interfaces) de persistência
 │   └── db/               # PostgreSQL (Drizzle): workflows versionados, execuções, logs por nó, métricas
-├── docker-compose.yml    # PostgreSQL 17 + Redis 7
+├── infra/                # Configuração do Prometheus e painel do Grafana
+├── docker-compose.yml    # PostgreSQL 17 + Redis 7 (+ Prometheus e Grafana, opcionais)
 └── vitest.config.ts
 ```
 
@@ -35,6 +37,7 @@ pnpm test:coverage   # com cobertura (limites: 90% linhas/funções, 85% branche
 pnpm typecheck       # tsc estrito em src + testes
 pnpm build           # emite dist/ de todos os pacotes (project references)
 pnpm infra:up        # sobe PostgreSQL e Redis (cp .env.example .env para customizar)
+pnpm infra:obs       # idem, com Prometheus e Grafana
 pnpm demo            # build + executa o exemplo paralelo
 pnpm web             # editor visual em http://localhost:5173 (precisa de pnpm api e pnpm worker)
 ```
@@ -92,7 +95,8 @@ cliente ──HTTP──▶ API (Fastify) ──valida, registra, enfileira─�
 
 | Método e rota | O que faz |
 | --- | --- |
-| `GET /health` | Saúde da API e do Redis |
+| `GET /health/live` · `GET /health/ready` · `GET /health` | Saúde da API, do Redis e do PostgreSQL (Fase 6) |
+| `GET /metrics` | Métricas Prometheus (Fase 6) |
 | `POST /workflows` · `PUT /workflows/:id` | Valida e registra; sincroniza webhooks e agendamentos. Erros: `400 INVALID_SCHEMA`, `422 INVALID_WORKFLOW`/`INVALID_CRON`, `409 WEBHOOK_CONFLICT`/`WORKFLOW_EXISTS` |
 | `GET /workflows` · `GET /workflows/:id` · `DELETE /workflows/:id` | Consulta e remoção (remove também webhooks e agendamentos) |
 | `POST /workflows/:id/runs` | Execução manual `{ triggerId?, payload? }` → `202 { runId }` |
@@ -116,6 +120,7 @@ curl localhost:3000/runs/<runId>
 | `FLOWFORGE_PREFIX` | `flowforge` | Prefixo das chaves (isola ambientes) |
 | `API_HOST` / `API_PORT` | `127.0.0.1` / `3000` | Endereço da API (use `0.0.0.0` em container para expor na rede) |
 | `WORKER_CONCURRENCY` | `5` | Execuções simultâneas por worker |
+| `WORKER_HTTP_HOST` / `WORKER_HTTP_PORT` | `127.0.0.1` / `9464` | Health checks e métricas do worker (usa a próxima porta livre se estiver ocupada) |
 | `RUN_MAX_ATTEMPTS` | `5` | Tentativas por execução |
 | `RUN_BACKOFF_BASE_MS` / `RUN_BACKOFF_MAX_MS` | `1000` / `60000` | Atraso inicial e teto do backoff |
 | `RUN_BACKOFF_JITTER` | `0.2` | Fração aleatória do atraso (0 a 1) |
@@ -245,6 +250,59 @@ Sem `ANTHROPIC_API_KEY`, tudo continua funcionando: a API responde `503 AI_NOT_C
 | `LLM_EFFORT` | (do modelo) | `low`, `medium`, `high`, `xhigh` ou `max`. |
 | `LLM_MAX_TOKENS` | `4096` | `maxTokens` do nó `ai.llm` quando ele não define um. |
 | `LLM_TIMEOUT_MS` | `600000` | Timeout por chamada ao modelo. |
+
+## Fase 6: observabilidade
+
+### Logs
+
+API e worker escrevem JSON (pino) na saída padrão. Cada requisição recebe um `requestId` (ou aproveita o `x-request-id` do cliente), que volta na resposta, viaja no job e aparece em cada linha do worker, junto de `runId`, `jobId`, `workflowId` e `attempt`. Para seguir um pedido do HTTP até o nó que falhou, filtre por um único valor:
+
+```bash
+pnpm worker | grep pedido-42
+```
+
+- Com `LOG_LEVEL=debug`, cada nó concluído também vira uma linha. Entradas e saídas nunca vão para o log: ficam em `GET /runs/:id/executions`.
+- Execuções do Cron não têm `requestId`; use o `runId`.
+- Segredos são ocultados: campos como `authorization`, `apiKey` e `password`, credenciais em URLs, tokens `Bearer`, chaves `sk-…` e os valores da query string das requisições. É uma rede de segurança por nome e formato: um segredo em texto livre, sem formato reconhecível, não é detectado.
+
+### Health checks
+
+| Rota | API | Worker | Significado |
+| --- | --- | --- | --- |
+| `/health/live` | sim | sim | O processo responde. Use para decidir reiniciar. |
+| `/health/ready` | sim | sim | Redis, PostgreSQL (e, no worker, o consumo da fila) estão ok. Responde `503` se algo falhar. Use para decidir enviar carga. |
+| `/health` | sim | não | Versão resumida de `/health/ready`. |
+
+O worker atende em `http://127.0.0.1:9464`. Se a porta estiver ocupada (vários workers na mesma máquina), ele usa a próxima livre e registra qual foi no log.
+
+### Métricas
+
+`GET /metrics` no formato Prometheus, na API e em cada worker:
+
+| Métrica | Origem | Rótulos |
+| --- | --- | --- |
+| `flowforge_http_request_duration_seconds` | API | `method`, `route`, `status_code` |
+| `flowforge_runs_enqueued_total` | API | `trigger_kind` |
+| `flowforge_queue_jobs` | API | `queue` (`runs`, `dead-letter`), `state` |
+| `flowforge_run_attempt_duration_seconds` | worker | `outcome` (`succeeded`, `retrying`, `dead_lettered`, `error`) |
+| `flowforge_runs_finished_total` | worker | `status`, `trigger_kind` |
+| `flowforge_run_queue_wait_seconds` | worker | |
+| `flowforge_node_duration_seconds` | worker | `node_type`, `status` |
+| `flowforge_dead_letters_total` | worker | `reason` |
+| `flowforge_llm_request_duration_seconds` | ambos | `provider`, `outcome` |
+| `flowforge_llm_tokens_total` | ambos | `provider`, `model`, `direction` |
+
+Ids de workflow e de execução não viram rótulo, para o número de séries não crescer sem limite. Os números por workflow estão em `GET /workflows/:id/metrics`.
+
+Para ver o painel pronto:
+
+```bash
+pnpm infra:obs       # sobe também Prometheus (http://localhost:9090) e Grafana (http://localhost:3001)
+```
+
+O Grafana abre direto no painel, sem login, em modo leitura. Para editar, entre como `admin` com a senha de `GRAFANA_PASSWORD` (padrão `flowforge`). No Linux, inicie a API com `API_HOST=0.0.0.0` e o worker com `WORKER_HTTP_HOST=0.0.0.0` para o Prometheus alcançá-los de dentro do Docker.
+
+`/metrics` e `/health` não têm autenticação. Ao expor a API na internet, bloqueie essas rotas no proxy.
 
 ## `@flowforge/shared`
 

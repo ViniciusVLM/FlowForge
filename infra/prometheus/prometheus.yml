@@ -1,0 +1,20 @@
+# A API e os workers rodam na sua máquina (pnpm api / pnpm worker), fora do Docker:
+# o Prometheus os alcança por host.docker.internal.
+global:
+  scrape_interval: 5s
+  scrape_timeout: 4s
+
+scrape_configs:
+  - job_name: flowforge-api
+    static_configs:
+      - targets: ["host.docker.internal:3000"]
+
+  # Cada worker extra na mesma máquina usa a próxima porta livre a partir de 9464.
+  # As portas sem worker aparecem como DOWN: é esperado.
+  - job_name: flowforge-worker
+    static_configs:
+      - targets:
+          - "host.docker.internal:9464"
+          - "host.docker.internal:9465"
+          - "host.docker.internal:9466"
+          - "host.docker.internal:9467"

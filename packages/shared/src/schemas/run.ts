@@ -16,6 +16,12 @@ export const TRIGGER_KINDS = ["manual", "webhook", "cron"] as const;
 export const TriggerKindSchema = z.enum(TRIGGER_KINDS);
 export type TriggerKind = z.infer<typeof TriggerKindSchema>;
 
+/**
+ * Id de correlação: nasce na requisição HTTP, viaja no job e aparece nos logs do worker.
+ * O alfabeto restrito impede injeção em logs e cabeçalhos.
+ */
+export const RequestIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/, { message: "Id de requisição inválido" });
+
 /** Dados de um job na fila de execuções. */
 export const RunJobDataSchema = z.object({
   /** Ausente em jobs criados pelo agendador Cron: o worker deriva o id do job. */
@@ -23,6 +29,8 @@ export const RunJobDataSchema = z.object({
   workflowId: IdentifierSchema,
   triggerId: IdentifierSchema,
   triggerKind: TriggerKindSchema,
+  /** Requisição que originou a execução. Ausente em jobs do Cron. */
+  requestId: RequestIdSchema.optional(),
   /** Usado só quando o worker precisa criar o registro da execução (jobs do Cron). */
   payload: z.unknown().optional(),
 });

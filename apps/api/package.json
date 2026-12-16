@@ -18,6 +18,7 @@
     "@flowforge/ai": "workspace:*",
     "@flowforge/core": "workspace:*",
     "@flowforge/db": "workspace:*",
+    "@flowforge/observability": "workspace:*",
     "@flowforge/queue": "workspace:*",
     "@flowforge/shared": "workspace:*",
     "fastify": "^5.12.8",

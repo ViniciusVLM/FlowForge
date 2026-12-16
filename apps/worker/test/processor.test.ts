@@ -2,6 +2,7 @@ import { UnrecoverableError } from "bullmq";
 import { describe, expect, it } from "vitest";
 import { FakeLlmProvider } from "@flowforge/ai";
 import { createDefaultExecutors, LlmError } from "@flowforge/core";
+import { createWorkerMetrics } from "@flowforge/observability";
 import { MemoryDeadLetterQueue, MemoryRunStore, MemoryWorkflowStore, type RunStore } from "@flowforge/queue";
 import { WorkflowSchema, type RunMeta, type Workflow } from "@flowforge/shared";
 import { handleFailedJob, processRunJob, RetryableRunError, runIdForJob, type ProcessorDeps, type RunJob } from "../src/processor.js";
@@ -324,6 +325,75 @@ describe("processRunJob", () => {
   it("runIdForJob exige id quando não há runId", () => {
     expect(() => runIdForJob({ workflowId: "a", triggerId: "b", triggerKind: "cron" }, undefined)).toThrow(UnrecoverableError);
     expect(runIdForJob({ runId: "r1", workflowId: "a", triggerId: "b", triggerKind: "manual" }, "j")).toBe("r1");
+  });
+});
+
+describe("logs e métricas (Fase 6)", () => {
+  const observe = async (script: Record<string, Scripted[]>) => {
+    const ctx = await setup(script);
+    const lines: { level: string; fields: Record<string, unknown>; msg: string | undefined }[] = [];
+    const write = (level: string) => (fields: object, msg?: string) => void lines.push({ level, fields: fields as Record<string, unknown>, msg });
+    const metrics = createWorkerMetrics({ processMetrics: false });
+    const deps: ProcessorDeps = {
+      ...ctx.deps,
+      metrics,
+      logger: { debug: write("debug"), info: write("info"), warn: write("warn"), error: write("error") },
+    };
+    await ctx.runs.create(newRun({ createdAt: new Date(T0.getTime() - 2000).toISOString() }), pipeline);
+    return { ...ctx, deps, lines, metrics: () => metrics.registry.metrics() };
+  };
+  const data = { runId: "run-1", workflowId: pipeline.id, triggerId: "start", triggerKind: "manual", requestId: "req-7" };
+
+  it("toda linha liga requisição, job, execução e tentativa; nós trazem id e tipo, sem entrada nem saída", async () => {
+    const { deps, lines } = await observe({ [NOTIFY]: [503, 200] });
+    await expect(processRunJob(job(0, data), deps)).rejects.toBeInstanceOf(RetryableRunError);
+    await processRunJob(job(1, data), deps);
+
+    for (const { fields } of lines) expect(fields).toMatchObject({ requestId: "req-7", runId: "run-1", jobId: expect.any(String), attempt: expect.any(Number) });
+    expect(lines.find((line) => line.msg === "nó falhou")).toMatchObject({
+      level: "warn",
+      fields: { nodeId: "notify", nodeType: "action.http", attempt: 1, error: { code: "HTTP_ERROR" } },
+    });
+    const done = lines.filter((line) => line.msg === "nó concluído");
+    expect(done.map((line) => line.fields["nodeId"])).toEqual(["start", "fetch_orders", "notify", "summary"]);
+    for (const { fields } of done) expect(Object.keys(fields)).not.toEqual(expect.arrayContaining(["output"]));
+  });
+
+  it("retry e sucesso: uma tentativa de cada desfecho e uma única execução encerrada", async () => {
+    const { deps, metrics } = await observe({ [NOTIFY]: [503, 200] });
+    await expect(processRunJob(job(0, data), deps)).rejects.toThrow();
+    await processRunJob(job(1, data), deps);
+
+    const text = await metrics();
+    expect(text).toContain('flowforge_run_attempt_duration_seconds_count{outcome="retrying"} 1');
+    expect(text).toContain('flowforge_run_attempt_duration_seconds_count{outcome="succeeded"} 1');
+    expect(text).toContain('flowforge_runs_finished_total{status="succeeded",trigger_kind="manual"} 1');
+    expect(text).toContain('flowforge_node_duration_seconds_count{node_type="action.http",status="failed"} 1');
+    expect(text).toContain('flowforge_node_duration_seconds_count{node_type="action.http",status="succeeded"} 2');
+    // Espera na fila: só a primeira tentativa conta.
+    expect(text).toContain("flowforge_run_queue_wait_seconds_sum 2");
+    expect(text).toContain("flowforge_run_queue_wait_seconds_count 1");
+    expect(text).not.toContain("flowforge_dead_letters_total{");
+  });
+
+  it("falha definitiva, job inválido e falha de infraestrutura contam na DLQ pelo motivo", async () => {
+    const { deps, metrics, runs } = await observe({ [NOTIFY]: [404] });
+    await expect(processRunJob(job(0, data), deps)).rejects.toBeInstanceOf(UnrecoverableError);
+    await expect(processRunJob(job(0, { lixo: true }), deps)).rejects.toBeInstanceOf(UnrecoverableError);
+    await runs.create(newRun({ id: "run-2" }), pipeline);
+    await handleFailedJob({ ...job(3, { ...data, runId: "run-2" }) }, new Error("job stalled"), deps);
+
+    const text = await metrics();
+    for (const reason of ["NON_RETRYABLE", "INVALID_JOB", "WORKER_ERROR"]) expect(text).toContain(`flowforge_dead_letters_total{reason="${reason}"} 1`);
+    expect(text).toContain('flowforge_run_attempt_duration_seconds_count{outcome="dead_lettered"} 2');
+    expect(text).toContain('flowforge_runs_finished_total{status="failed",trigger_kind="manual"} 2');
+  });
+
+  it("erro inesperado conta como error e continua sendo propagado", async () => {
+    const { deps, metrics } = await observe({});
+    const broken: ProcessorDeps = { ...deps, runs: { ...deps.runs, get: () => Promise.reject(new Error("banco fora")) } as RunStore };
+    await expect(processRunJob(job(0, data), broken)).rejects.toThrow("banco fora");
+    expect(await metrics()).toContain('flowforge_run_attempt_duration_seconds_count{outcome="error"} 1');
   });
 });
 

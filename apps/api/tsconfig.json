@@ -6,5 +6,5 @@
     "outDir": "dist"
   },
   "include": ["src/**/*.ts"],
-  "references": [{ "path": "../../packages/shared" }, { "path": "../../packages/core" }, { "path": "../../packages/ai" }, { "path": "../../packages/queue" }, { "path": "../../packages/db" }]
+  "references": [{ "path": "../../packages/shared" }, { "path": "../../packages/core" }, { "path": "../../packages/ai" }, { "path": "../../packages/observability" }, { "path": "../../packages/queue" }, { "path": "../../packages/db" }]
 }

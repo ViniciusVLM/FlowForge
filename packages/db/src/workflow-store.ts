@@ -45,7 +45,9 @@ export class PgWorkflowStore implements WorkflowStore {
     const routes = webhookRoutesOf(workflow);
     try {
       return await this.db.transaction(async (tx) => {
-        // Trava a linha do workflow: duas gravações simultâneas não geram a mesma versão.
+        // Uma gravação por vez para cada workflow. FOR UPDATE sozinho não basta: na PRIMEIRA
+        // gravação ainda não existe linha para travar, e duas simultâneas disputariam a versão 1.
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${workflow.id}, 0))`);
         const [current] = await tx
           .select({ currentVersion: workflows.currentVersion })
           .from(workflows)
